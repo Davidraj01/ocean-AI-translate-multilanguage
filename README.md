@@ -46,10 +46,9 @@ ffprobe -version
 1. Extract the ZIP.
 2. Install Python 3.11.
 3. Install FFmpeg and add its `bin` folder to PATH.
-4. Double-click `run_windows.bat` (port 8000).
-5. Open http://127.0.0.1:8000.
-6. Upload a short test video, choose one or more available target languages, and start processing.
-7. Download the finished MP4. Use VLC → Audio → Audio Track to switch tracks.
+4. Double-click `run_windows.bat` .
+5. Upload a short test video, choose one or more available target languages, and start processing.
+6. Download the finished MP4. Use VLC → Audio → Audio Track to switch tracks.
 
 ## Optional Whisper settings
 Set environment variables before launching:
