@@ -13,12 +13,7 @@ A standalone Windows-friendly prototype for creating a single MP4 containing the
 - Videos are not stored: uploads and temporary files are deleted after processing, results after download.
 - Download the finished MP4.
 
-## Port
-The app runs on port **8000** by default.
-- Start: `run_windows.bat`, or `.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000`
-- Open: http://127.0.0.1:8000
-- Change the port: set `PORT` before start, for example `set PORT=8080` and `python -m app.main`.
-- API base URL: `http://127.0.0.1:8000` (endpoints: `/api/languages`, `/api/upload`, `/api/process/{job_id}`, `/api/cancel/{job_id}`, `/api/status/{job_id}`, `/api/download/{job_id}`, `/api/preview/{job_id}/{name}`).
+
 
 ## Important prototype limitations
 - This is a local development prototype, **not a production-secure company deployment**. It has no employee login, access control, audit logs, cloud storage, retention policy, or job queue.
