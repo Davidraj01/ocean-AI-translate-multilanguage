@@ -1,14 +1,25 @@
-import os, uuid, shutil, subprocess, json, asyncio, threading, time
+import os, uuid, shutil, subprocess, json, asyncio, threading, time, math, re
 import requests
-from concurrent.futures import ThreadPoolExecutor
+import numpy as np
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Optional
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from faster_whisper import WhisperModel
+from faster_whisper.audio import decode_audio
+from faster_whisper.vad import get_speech_timestamps, VadOptions
 from deep_translator import GoogleTranslator
+import onnx_asr
+import onnxruntime as ort
 import edge_tts
+
+# CPU runtime for the parakeet-tamil-kili ONNX model (Tamil + English code-mixed speech).
+try:
+    from .kili_asr import OnnxASR as KiliASR
+except ImportError:
+    from app.kili_asr import OnnxASR as KiliASR
 
 ROOT = Path(__file__).resolve().parent.parent
 UPLOADS, OUTPUTS = ROOT / "uploads", ROOT / "outputs"
@@ -63,8 +74,180 @@ def get_model():
                 )
     return _model
 
-# Load the speech model in the background as soon as the server starts.
-threading.Thread(target=get_model, daemon=True).start()
+# Whisper uses different codes for a few languages.
+WHISPER_CODES = {"fil": "tl"}
+SR = 16000
+# Tamil speech: parakeet-tamil-kili (NVIDIA Parakeet TDT fine-tuned for conversational Tamil + English).
+# It keeps English words in Latin script ("AI", "IT industry", "full stack"), adds punctuation and gives
+# word timestamps, so the English translation is much more accurate. Model: shrirajh/parakeet-tamil-kili.
+# Set TAMIL_ASR_BACKEND=indic to use the older AI4Bharat IndicConformer model instead.
+_tamil_models = []
+_kili_model = None
+TAMIL_BACKEND = os.getenv("TAMIL_ASR_BACKEND", "kili").strip().lower()
+KILI_REPO = os.getenv("KILI_ASR_REPO", "shrirajh/parakeet-tamil-kili")
+KILI_LOCAL = ROOT / "models" / "kili"
+KILI_ONNX = KILI_LOCAL / "onnx"
+KILI_FILES = ["onnx/encoder.onnx", "onnx/encoder.onnx.data", "onnx/dec.npz", "onnx/frontend.npz", "onnx/meta.json"]
+TAMIL_MODEL = os.getenv("TAMIL_ASR_MODEL", "OpenVoiceOS/ai4bharat-indicconformer-ta-onnx")
+TAMIL_WORKERS = max(1, min(4, int(os.getenv("TAMIL_ASR_WORKERS", str(os.cpu_count() or 4)))))
+
+
+def get_kili_model():
+    global _kili_model
+    if _kili_model is None:
+        with _model_lock:
+            if _kili_model is None:
+                from huggingface_hub import snapshot_download
+                if not all((KILI_LOCAL / f).exists() for f in KILI_FILES):
+                    snapshot_download(KILI_REPO, allow_patterns=KILI_FILES, local_dir=str(KILI_LOCAL))
+                threads = max(1, int(os.getenv("TAMIL_ASR_THREADS", str(os.cpu_count() or 4))))
+                # fp32 is accurate. onnxruntime 1.20.1 is ~7x faster than 1.3x for this model.
+                precision = os.getenv("TAMIL_ASR_PRECISION", "fp32").strip() or "fp32"
+                _kili_model = KiliASR(str(KILI_ONNX), threads=threads, precision=precision)
+    return _kili_model
+
+
+def get_tamil_models():
+    global _tamil_models
+    if not _tamil_models:
+        with _model_lock:
+            if not _tamil_models:
+                threads = max(1, int(os.getenv("WHISPER_THREADS", str(os.cpu_count() or 4))) // TAMIL_WORKERS)
+                so = ort.SessionOptions()
+                so.intra_op_num_threads = threads
+                so.inter_op_num_threads = 1
+                # fp32 is faster than int8 for this model on most CPUs. Set TAMIL_ASR_QUANT=int8 to try int8.
+                quant = os.getenv("TAMIL_ASR_QUANT", "").strip() or None
+                _tamil_models = [
+                    onnx_asr.load_model(TAMIL_MODEL, quantization=quant, sess_options=so)
+                    for _ in range(TAMIL_WORKERS)
+                ]
+    return _tamil_models
+
+def detect_spoken_language(wav):
+    # Find out which language is spoken before choosing the speech model.
+    audio = decode_audio(str(wav), sampling_rate=SR)
+    lang, prob, _ = get_model().detect_language(audio=audio, vad_filter=True, language_detection_segments=3)
+    return lang or "en"
+
+def group_tamil_words(words):
+    # Group word timestamps from the Tamil model into subtitle-sized sentences.
+    segs, cur = [], []
+    for w, s, e in words:
+        if cur:
+            gap = s - cur[-1][2]
+            dur = e - cur[0][1]
+            n = len(cur)
+            tlen = len(" ".join(x[0] for x in cur))
+            if n >= 3 and (gap >= 0.8 or (n >= 6 and gap >= 0.5) or dur >= 13.0 or tlen >= 110):
+                segs.append(cur); cur = []
+        cur.append((w, s, e))
+        joined = " ".join(x[0] for x in cur)
+        if len(cur) >= 4 and re.search(r"[.?!]$", w) and len(joined) >= 25:
+            segs.append(cur); cur = []
+        elif len(joined) > 150:
+            segs.append(cur); cur = []
+    if cur:
+        segs.append(cur)
+    out = []
+    for c in segs:
+        txt = " ".join(x[0] for x in c)
+        txt = re.sub(r"\s+([,.?!])", r"\1", txt).strip()
+        if txt:
+            out.append({"start": round(c[0][1], 2), "end": round(c[-1][1], 2), "text": txt})
+    return out
+
+
+def transcribe_tamil_kili(wav, set_progress=None, check_cancel=None):
+    audio = decode_audio(str(wav), sampling_rate=SR)
+    if set_progress:
+        set_progress("Transcribing Tamil speech (Tamil + English model)")
+    model = get_kili_model()
+    if check_cancel:
+        check_cancel()
+    _, words = model.transcribe_words(audio)
+    if check_cancel:
+        check_cancel()
+    return group_tamil_words(words)
+
+
+def transcribe_tamil(wav, set_progress=None, check_cancel=None):
+    # Use the code-mixed Tamil + English model first; fall back to IndicConformer if it fails.
+    if TAMIL_BACKEND != "indic":
+        try:
+            segs = transcribe_tamil_kili(wav, set_progress, check_cancel)
+            if segs:
+                return segs
+        except JobCancelled:
+            raise
+        except Exception:
+            pass
+    return transcribe_tamil_indic(wav, set_progress, check_cancel)
+
+
+def transcribe_tamil_indic(wav, set_progress=None, check_cancel=None):
+    # The Tamil model works best on single sentences: cut speech at pauses into chunks (max 15s)
+    # and transcribe each chunk separately. Chunk start/end times become the subtitle timing.
+    audio = decode_audio(str(wav), sampling_rate=SR)
+    regions = get_speech_timestamps(
+        audio,
+        VadOptions(threshold=0.5, min_speech_duration_ms=250, min_silence_duration_ms=300, speech_pad_ms=150),
+    )
+    max_chunk = 15.0
+    chunks = []
+    for r in regions:
+        s, e = r["start"] / SR, r["end"] / SR
+        if chunks and e - chunks[-1][0] <= max_chunk and s - chunks[-1][1] <= 0.6:
+            chunks[-1][1] = e
+        else:
+            chunks.append([s, e])
+    final = []
+    for s, e in chunks:
+        n = max(1, int(math.ceil((e - s) / max_chunk)))
+        step = (e - s) / n
+        for i in range(n):
+            final.append([s + i * step, s + (i + 1) * step])
+    models = get_tamil_models()
+
+    def run_chunk(k, s, e):
+        if check_cancel:
+            check_cancel()
+        part = audio[int(s * SR):int(e * SR)].astype(np.float32)
+        if len(part) < int(SR * 0.3):
+            return None
+        try:
+            text = str(models[k % len(models)].recognize(part, sample_rate=SR)).strip()
+        except Exception:
+            return None
+        if not text:
+            return None
+        return {"start": round(s, 2), "end": round(e, 2), "text": text}
+
+    results = {}
+    done = 0
+    with ThreadPoolExecutor(max_workers=len(models)) as tp:
+        futures = {tp.submit(run_chunk, k, s, e): k for k, (s, e) in enumerate(final)}
+        for fut in as_completed(futures):
+            done += 1
+            item = fut.result()
+            if item:
+                results[futures[fut]] = item
+            if set_progress and (done % 5 == 0 or done == len(final)):
+                set_progress(f"Transcribing Tamil speech - part {done}/{len(final)}")
+    return [results[k] for k in sorted(results)]
+
+# Load the speech models in the background as soon as the server starts.
+def _preload():
+    try:
+        get_model()
+        if TAMIL_BACKEND == "indic":
+            get_tamil_models()
+        else:
+            get_kili_model()
+    except Exception:
+        pass
+
+threading.Thread(target=_preload, daemon=True).start()
 
 def run(cmd):
     p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -83,9 +266,11 @@ def ffprobe_duration(path):
     return float(out.strip())
 
 def _translate_get(texts, code, source):
-    r = requests.get(
+    # Send the texts in the POST body so long transcripts do not break the URL.
+    r = requests.post(
         "https://clients5.google.com/translate_a/t",
-        params={"client": "dict-chrome-ex", "sl": source, "tl": code, "q": texts},
+        params={"client": "dict-chrome-ex", "sl": source, "tl": code},
+        data={"q": texts},
         timeout=15,
     )
     r.raise_for_status()
@@ -140,6 +325,68 @@ def translate_batch(texts, code, source="auto"):
         result.extend(done)
     return result
 
+# English words that people mix into Tamil speech. The Tamil speech model writes them in
+# Tamil script, and the translator then guesses the wrong English word.
+# Put common words back in English before translation so the meaning stays correct.
+_TA = "\u0B80-\u0BFF"
+_TAMIL_MIXED_WORDS = [
+    (r"இட\s+இண்டஸ்ட்ரி|இ\s+இண்டஸ்ட்ரி", "IT industry"),
+    (r"இண்டஸ்ட்ரி", "industry"),
+    (r"டெக்னாலஜி", "technology"),
+    (r"லேட்டஸ்ட்|லடஸ்ட்", "latest"),
+    (r"(?:ஆ|அ)ர்டிஃ?பிஷி\S*\s+இன்ட\S+|அர்டிஃபிஷியல்\s+இன்டல்லிகென்ஸ்", "Artificial Intelligence"),
+    (r"இன்டல்லிகென்ஸ்|இன்டலஜென்ஸ்|இண்டல்லிகென்ஸ்", "intelligence"),
+    (r"ஃ?புல்\s+ஸ்டாக\S*|ஃ?புல்\s+ஸ்டேக\S*|ஃபுல்\s+ஸ்டாக\S*", "full stack"),
+    (r"டெ?வே?லப்ப(?:ர்|ர்ஸ்)", "developer"),
+    (r"டெவலப்(?!\S)", "develop"),
+    (r"ப்ராடக்டிவிட்டி|ப்ரடக்டிவிட்டி|புரொடக்டிவிட்டி|பரராடக்டிவிட்டி", "productivity"),
+    (r"ரேபிளேஸ்|ரிப்ளேஸ்|ரிபேஸ்|ரிபிஸ்", "replace"),
+    (r"டேலண்ட்\S*", "talent"),
+    (r"ஆஃபீஸ்\S*|ஆபீஸ்\S*", "office"),
+    (r"ஸ்கில்ஸ்", "skills"),
+    (r"அப்ளிகேஷன்|ஆப்பிளிகேஷன்|அப்ளைஷன்", "application"),
+    (r"இன்டர்வியூ", "interview"),
+    (r"எம்ப்ளோய்மெண்ட்", "employment"),
+    (r"ஆப்பர்சூனிட்டி|ஓப்போர்துனிட்டி|ஆபர்சுனிட்டி|ஓப்போர்துனிட்டி", "opportunity"),
+    (r"ப்ரோஃ?பிட\S*|ப்ரோஃ?பித\S*|ப்ரோபிட\S*", "profit"),
+    (r"கம்பெனி", "company"),
+    (r"கம்பயூட்டர்|கம்பியூட்டர்|கம்புடர்|கம்பூட்டர்", "computer"),
+    (r"டிகிரி\S*|டிக்ரீ\S*|டிகிரீ\S*|டெிரீ", "degree"),
+    (r"டிஸ்கரேஜ்|டிஸ்கரேஜ்", "discourage"),
+    (r"பாசிட்டிவ்\S*", "positive"),
+    (r"நெகட்டிவ்", "negative"),
+    (r"ஸ்பீட்\S*|ஸ்பீடாக", "speed"),
+    (r"டே\s+பை\s+டே|டே\s+பிடே", "day by day"),
+    (r"அப்?டேட்\S*|அப்டேட்\S*|உப்தேதி|உபஸ்கில்|அப்\s+ஸ்கில்", "update"),
+    (r"மென்டன்\S*|மென்ஷன்\S*|மென்சன்\S*", "mention"),
+    (r"பைத்தான்", "Python"),
+    (r"ஜாவா", "Java"),
+    (r"ஜிபிடி", "GPT"),
+    (r"எச்ஆர்", "HR"),
+    (r"ஏஐ|ஏ\s+ஐ", "AI"),
+]
+_TAMIL_MIXED_RX = [(re.compile(rf"(?<![{_TA}])(?:{p})(?![{_TA}])"), r) for p, r in _TAMIL_MIXED_WORDS]
+
+
+def fix_code_mixed(text):
+    for rx, rep in _TAMIL_MIXED_RX:
+        text = rx.sub(rep, text)
+    return text
+
+
+def polish_translation(text, code):
+    # Small clean-up so subtitles look professional.
+    text = re.sub(r"\s+", " ", (text or "").strip())
+    if not text:
+        return text
+    if code == "en":
+        text = re.sub(r"\bi\b", "I", text)
+        text = re.sub(r"\bai\b", "AI", text)
+    if text[0].isalpha():
+        text = text[0].upper() + text[1:]
+    return text
+
+
 def make_vtt(segments):
     # Build WebVTT subtitles from timed text segments.
     def ts(t):
@@ -160,7 +407,7 @@ def make_vtt(segments):
 class JobCancelled(Exception):
     pass
 
-def process_video(job_id, input_path, target_codes):
+def process_video(job_id, input_path, target_codes, source_lang="auto"):
     started = time.time()
     work = OUTPUTS / job_id
     work.mkdir(exist_ok=True)
@@ -184,26 +431,35 @@ def process_video(job_id, input_path, target_codes):
         set_progress("Transcribing original speech")
         transcript = []
         detect_result = {}
+        source = (source_lang or "auto").strip().lower()
         check_cancel()
         with _transcribe_lock:
             check_cancel()
-            model = get_model()
-            segments, info = model.transcribe(
-                str(wav),
-                vad_filter=True,
-                beam_size=1,
-                best_of=1,
-                condition_on_previous_text=False,
-                word_timestamps=False,
-            )
-            for s in segments:
-                text = s.text.strip()
-                if text:
-                    transcript.append({"start":float(s.start),"end":float(s.end),"text":text})
-                    if len(transcript) % 10 == 0:
-                        set_progress(f"Transcribing original speech - {len(transcript)} segments")
-                        check_cancel()
-            detect_result["language"] = info.language
+            if source == "auto":
+                set_progress("Detecting spoken language")
+                detected = detect_spoken_language(wav)
+            else:
+                detected = WHISPER_CODES.get(source, source)
+            if detected == "ta":
+                # Tamil speech: use the Tamil fine-tuned model for a readable transcript.
+                set_progress("Transcribing Tamil speech")
+                transcript = transcribe_tamil(wav, set_progress, check_cancel)
+                info_lang = "ta"
+            else:
+                model = get_model()
+                opts = {"vad_filter": True, "beam_size": 1, "best_of": 1, "condition_on_previous_text": False, "word_timestamps": False}
+                if source != "auto":
+                    opts["language"] = detected
+                segments, info = model.transcribe(str(wav), **opts)
+                for s in segments:
+                    text = s.text.strip()
+                    if text:
+                        transcript.append({"start":float(s.start),"end":float(s.end),"text":text})
+                        if len(transcript) % 10 == 0:
+                            set_progress(f"Transcribing original speech - {len(transcript)} segments")
+                            check_cancel()
+                info_lang = info.language
+            detect_result["language"] = info_lang
         check_cancel()
         if not transcript:
             raise RuntimeError("No speech was detected in this video.")
@@ -213,9 +469,11 @@ def process_video(job_id, input_path, target_codes):
         set_progress(f"Translating into {len(target_codes)} language(s)")
         texts = [seg["text"] for seg in transcript]
         source_lang = detect_result.get("language") or "auto"
+        # For Tamil speech, put mixed-in English words back in English so the meaning is correct.
+        tr_texts = [fix_code_mixed(t) for t in texts] if source_lang == "ta" else texts
         with ThreadPoolExecutor(max_workers=max(1, len(target_codes))) as tp:
-            translated_lists = list(tp.map(lambda code: translate_batch(texts, code, source_lang), target_codes))
-        translations = dict(zip(target_codes, translated_lists))
+            translated_lists = list(tp.map(lambda code: translate_batch(tr_texts, code, source_lang), target_codes))
+        translations = {code: [polish_translation(t, code) for t in lst] for code, lst in zip(target_codes, translated_lists)}
         check_cancel()
 
         # Generate all voice segments in parallel with a timeout so a stuck request cannot stall the job.
@@ -320,22 +578,19 @@ def process_video(job_id, input_path, target_codes):
                     f"apad,atrim=duration={total_duration:.3f}{norm}[m{code}]"
                 )
         cmd += ["-filter_complex", ";".join(filter_parts)]
-        # Put the dubbed tracks first so every player plays the translation by default.
-        # The original audio is kept as the last selectable track.
+        # The downloaded MP4 holds the dubbed tracks only, so every player plays the
+        # translated audio at once (some players ignore the default-track flag and
+        # play the original audio). The original audio stays as a selectable track in
+        # the in-page player; it is built below from the uploaded file.
         cmd += ["-map","0:v:0"]
         for code in target_codes:
             cmd += ["-map", f"[m{code}]"]
-        cmd += ["-map","0:a?"]
         cmd += ["-c:v","copy","-c:a","aac","-b:a","160k"]
         orig_codec = audio_codec(input_path)
-        if orig_codec == "aac":
-            # Copy the original audio when it is already AAC (faster than re-encoding).
-            cmd += [f"-c:a:{len(target_codes)}", "copy"]
         for i, code in enumerate(target_codes):
             iso = ISO_CODES.get(code, code)
             cmd += [f"-metadata:s:a:{i}", f"language={iso}", f"-metadata:s:a:{i}", f"title={LANGUAGES[code]['name']}",
                     f"-disposition:a:{i}", "default" if i == 0 else "0"]
-        cmd += [f"-metadata:s:a:{len(target_codes)}", "title=Original audio", f"-disposition:a:{len(target_codes)}", "0"]
         output = OUTPUTS / f"{job_id}_multilingual.mp4"
         cmd += ["-movflags","+faststart",str(output)]
         run(["ffmpeg","-nostdin","-loglevel","error"] + cmd[1:])
@@ -346,24 +601,32 @@ def process_video(job_id, input_path, target_codes):
         set_progress("Preparing preview player")
         pv = OUTPUTS / f"{job_id}_preview"
         pv.mkdir(exist_ok=True)
-        run(["ffmpeg","-nostdin","-y","-loglevel","error","-i",str(output),"-map","0:v:0","-c","copy","-movflags","+faststart",str(pv / "video.mp4")])
+        # Build the video-only file, the audio track files, and the subtitle files in parallel.
+        jobs_pv = [
+            ["ffmpeg","-nostdin","-y","-loglevel","error","-i",str(output),"-map","0:v:0","-c","copy","-movflags","+faststart",str(pv / "video.mp4")]
+        ]
+        for i in range(len(target_codes)):
+            jobs_pv.append(["ffmpeg","-nostdin","-y","-loglevel","error","-i",str(output),"-map",f"0:a:{i}","-c","copy",str(pv / f"audio_{i}.m4a")])
+        if orig_codec:
+            # Original track for the player menu: copy it when it is already AAC, else re-encode.
+            orig_args = ["ffmpeg","-nostdin","-y","-loglevel","error","-i",str(input_path),"-map","0:a:0","-vn"]
+            orig_args += ["-c","copy"] if orig_codec == "aac" else ["-c:a","aac","-b:a","160k"]
+            jobs_pv.append(orig_args + [str(pv / "audio_original.m4a")])
+        with ThreadPoolExecutor(max_workers=4) as ptp:
+            list(ptp.map(run, jobs_pv))
         tracks = []
         for i, code in enumerate(target_codes):
-            name = f"audio_{i}.m4a"
-            run(["ffmpeg","-nostdin","-y","-loglevel","error","-i",str(output),"-map",f"0:a:{i}","-c","copy",str(pv / name)])
             # Subtitles in the same language as this audio track.
             subs = [{"start":seg["start"],"end":seg["end"],"text":translations[code][n]} for n, seg in enumerate(transcript)]
             sub_name = f"subs_{i}.vtt"
             (pv / sub_name).write_text(make_vtt(subs), encoding="utf-8")
-            tracks.append({"name":LANGUAGES[code]["name"],"src":f"/api/preview/{job_id}/{name}","subs":f"/api/preview/{job_id}/{sub_name}"})
+            tracks.append({"name":LANGUAGES[code]["name"],"src":f"/api/preview/{job_id}/audio_{i}.m4a","subs":f"/api/preview/{job_id}/{sub_name}"})
         if orig_codec:
-            name = "audio_original.m4a"
-            run(["ffmpeg","-nostdin","-y","-loglevel","error","-i",str(output),"-map",f"0:a:{len(target_codes)}","-c","copy",str(pv / name)])
             orig_lang = detect_result.get("language") or ""
             orig_name = LANGUAGES.get(orig_lang,{}).get("name") or "Original"
             # Subtitles of the original speech, in the original language.
             (pv / "subs_original.vtt").write_text(make_vtt(transcript), encoding="utf-8")
-            tracks.append({"name":f"{orig_name} [Original]","src":f"/api/preview/{job_id}/{name}","subs":f"/api/preview/{job_id}/subs_original.vtt"})
+            tracks.append({"name":f"{orig_name} [Original]","src":f"/api/preview/{job_id}/audio_original.m4a","subs":f"/api/preview/{job_id}/subs_original.vtt"})
 
         elapsed = time.time() - started
         jobs[job_id] = {"status":"done","progress":f"Ready to download ({elapsed:.1f}s)","download":f"/api/download/{job_id}","languages":[LANGUAGES[c]["name"] for c in target_codes],"elapsed_seconds":round(elapsed,1),"preview":{"video":f"/api/preview/{job_id}/video.mp4","tracks":tracks}}
@@ -414,14 +677,16 @@ async def upload(video: UploadFile = File(...)):
     return {"job_id":job_id,"duration_seconds":round(duration,1)}
 
 @app.post("/api/process/{job_id}")
-async def start_process(job_id: str, languages: str = Form(...)):
+async def start_process(job_id: str, languages: str = Form(...), source: str = Form("auto")):
     if job_id not in jobs: raise HTTPException(404,"Upload not found.")
     if jobs[job_id]["status"] == "processing": raise HTTPException(409,"Already processing.")
     codes = [c for c in languages.split(",") if c in LANGUAGES]
     if not codes: raise HTTPException(400,"Select at least one target language.")
+    source = (source or "auto").strip().lower()
+    if source != "auto" and source not in LANGUAGES: raise HTTPException(400,"Unknown spoken language.")
     path = UPLOADS / jobs[job_id]["filename"]
     # Process in a background thread so the browser can poll status.
-    threading.Thread(target=process_video, args=(job_id,path,codes), daemon=True).start()
+    threading.Thread(target=process_video, args=(job_id,path,codes,source), daemon=True).start()
     return {"job_id":job_id,"status":"processing"}
 
 @app.post("/api/cancel/{job_id}")

@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>OceanVoice | Multilingual Video Studio</title><link rel="stylesheet" href="/static/style.css?v=3"></head>
+<title>OceanVoice | Multilingual Video Studio</title><link rel="stylesheet" href="/static/style.css?v=5"></head>
 <body>
 <header><div class="wrap head"><div class="brand"><div class="mark">OV</div><div><b>OceanVoice</b><small>Multilingual Video Studio</small></div></div><div class="headright"><span class="pill">AI DUBBING STUDIO</span><span class="internal">COMPANY WORKSPACE</span></div></div></header>
 <main>
@@ -10,6 +10,7 @@
 <label class="drop" id="drop"><input id="video" type="file" accept="video/mp4,video/quicktime,video/x-matroska,video/webm"><div class="uploadicon">↑</div><b>Choose your video</b><span>Generation starts automatically after you choose a file</span><div id="filename" class="filename"></div></label></div>
 <div class="divider"></div>
 <div class="col"><div class="step"><span class="num">02</span><div><b>Choose dubbing languages</b><small>Tamil is selected by default. The first selected language is the default audio track.</small></div></div>
+<div class="srcrow"><label for="srcLang">Spoken language in the video</label><select id="srcLang"><option value="auto">Auto-detect</option></select></div>
 <div id="langs" class="languages"></div>
 <button id="go" disabled>Create multilingual video <span>→</span></button>
 <div id="status" class="status" aria-live="polite"></div><div id="bar" class="bar" hidden><i id="barfill"></i></div>
@@ -29,14 +30,15 @@
 <button id="pvMute" aria-label="Mute">🔊</button>
 <input id="pvVol" class="pv-vol" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume">
 <button id="pvGear" aria-label="Audio tracks" title="Audio">⚙</button>
+<a id="pvDl" class="pv-dl" href="#" download title="Download MP4">⬇ Download</a>
 <button id="pvFull" aria-label="Fullscreen">⛶</button>
 </div>
 </div>
 <p class="pv-note">Preview player: switch audio tracks with the ⚙ Audio button. Each audio track shows subtitles in its own language.</p>
 </div>
-<p class="privacy">The original audio is kept as a selectable track. Videos are not stored: uploads and temporary files are removed after processing, and the result is removed after download.</p></div>
+<p class="privacy">The original audio is a selectable track in this player. The downloaded MP4 has the translated audio tracks only. Videos are not stored: uploads and temporary files are removed after processing, and the result is removed after download.</p></div>
 </div>
-<div class="features"><div><b>Fast AI voices</b><span>Natural neural voices from Microsoft Edge TTS</span></div><div><b>Original preserved</b><span>The source audio stays as a second track</span></div><div><b>Clean output</b><span>One ready-to-share MP4 with audio tracks</span></div></div>
+<div class="features"><div><b>Fast AI voices</b><span>Natural neural voices from Microsoft Edge TTS</span></div><div><b>Original preserved</b><span>The source audio stays as a track in the player</span></div><div><b>Clean output</b><span>One ready-to-share MP4 with audio tracks</span></div></div>
 <div class="note"><b>Important</b><p>This starter uses free/open-source processing components. First-time setup downloads an AI speech model and needs internet for Edge TTS and translation. Translation and voice availability vary by language. For company deployment, add employee authentication, storage controls and a production job queue before exposing it publicly.</p></div>
 </section></main>
-<footer>OceanVoice · Internal company prototype</footer><script src="/static/app.js?v=3"></script></body></html>
+<footer>OceanVoice · Internal company prototype</footer><script src="/static/app.js?v=5"></script></body></html>

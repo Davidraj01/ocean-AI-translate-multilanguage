@@ -2,6 +2,9 @@ fastapi==0.115.12
 uvicorn[standard]==0.34.2
 python-multipart==0.0.20
 faster-whisper==1.1.1
+onnx-asr>=0.13
+onnxruntime==1.20.1
+huggingface_hub>=0.24
 deep-translator==1.11.4
 edge-tts==7.4.2
 requests>=2.31
