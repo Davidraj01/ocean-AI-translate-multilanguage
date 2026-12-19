@@ -31,6 +31,7 @@ A standalone Windows-friendly prototype for creating a single MP4 with dubbed au
 - FFmpeg and FFprobe installed and added to PATH
 - Internet connection for package installation, translation and Edge TTS
 - 8 GB RAM minimum recommended; 16 GB preferred
+- 
 
 ## Install FFmpeg
 Install FFmpeg from https://ffmpeg.org/download.html or a trusted Windows package manager. Confirm these commands work in a new terminal:
@@ -80,6 +81,7 @@ ocean_multilingual_dubbing/
 ```
 
 ## Company deployment checklist
+app starts on port 8000 at http://127.0.0.1:8000
 Before hosting this for employees or customers, add:
 - SSO or secure employee authentication and role-based authorization.
 - HTTPS, upload validation, malware scanning, rate limits and quotas.
