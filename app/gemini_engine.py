@@ -19,7 +19,7 @@ import requests
 
 API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
-FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"]
+FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 
 LANG_NAMES = {
     "ta": "Tamil", "en": "English", "hi": "Hindi", "ml": "Malayalam", "si": "Sinhala",
@@ -157,10 +157,10 @@ def _generate(prompt, use_schema=True, schema=None, thinking=None):
             if r.status_code in (401, 403):
                 break  # bad or blocked key: another model call will not help
             if r.status_code in (429, 500, 502, 503, 504):
-                # One short retry on the same model, then try the next model so a busy
-                # model ("high demand") cannot stall the whole job.
-                if attempt == 0:
-                    time.sleep(1.5)
+                # Retry the same model with a short wait: a busy model ("high demand")
+                # often answers after a few seconds. After two waits, try the next model.
+                if attempt < 2:
+                    time.sleep(1.5 * (attempt + 1) ** 2)
                     continue
                 break
             break

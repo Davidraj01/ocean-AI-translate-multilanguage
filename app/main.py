@@ -406,15 +406,24 @@ def estimate_pitch(audio, start, end):
 
 
 def assign_genders(audio, segments, male_below=165.0, hold=1.10):
-    # Give every line the voice of its speaker: male pitch gets the male voice, female
-    # pitch gets the female voice.
-    # 1. Measure the base pitch of every line. Below about 165 Hz is male speech.
-    # 2. When all pitches form one tight group (one speaker), every line uses that voice,
-    #    so one unclear or noisy line cannot flip the voice.
-    # 3. When low (male) and high (female) pitch groups both exist, every line follows
-    #    its own pitch. The middle point between the two groups is the limit. A line
-    #    within 10% of that limit keeps the voice of the line before (or the
-    #    speech-to-text gender label), so one unclear line cannot flip the voice.
+    # Give every line the voice of its speaker.
+    # 1. The Gemini speech-to-text model listens to the audio and gives "male" or
+    #    "female" for each line. That label is the first choice: it also works for a
+    #    man with a high voice, where pitch alone looks female.
+    # 2. Lines with no label (for example when the local speech model runs) use the
+    #    measured base pitch. Below about 165 Hz is male speech. When all pitches form
+    #    one tight group (one speaker), every line uses that voice. When low (male)
+    #    and high (female) pitch groups both exist, the middle point between the two
+    #    groups is the limit. A line within 10% of that limit keeps the voice of the
+    #    line before, so one unclear line cannot flip the voice.
+    labels = []
+    for seg in segments:
+        g = (seg.get("gender") or "").strip().lower()
+        labels.append(g if g in ("male", "female") else "")
+    if all(labels):
+        for seg, g in zip(segments, labels):
+            seg["gender"] = g
+        return
     if len(segments) > 2:
         with ThreadPoolExecutor(max_workers=min(8, len(segments))) as tp:
             pitches = list(tp.map(lambda seg: estimate_pitch(audio, seg["start"], seg["end"]), segments))
@@ -422,7 +431,7 @@ def assign_genders(audio, segments, male_below=165.0, hold=1.10):
         pitches = [estimate_pitch(audio, seg["start"], seg["end"]) for seg in segments]
     known = [p for p in pitches if p > 0]
     single = ""
-    if len(known) >= 3:
+    if not any(labels) and len(known) >= 3:
         mid = float(np.median(known))
         far = [p for p in known if not (0.72 * mid <= p <= 1.38 * mid)]
         # A far pitch inside the normal human voice range is a second speaker.
@@ -435,24 +444,21 @@ def assign_genders(audio, segments, male_below=165.0, hold=1.10):
     else:
         boundary = math.sqrt(float(np.median(low_c)) * float(np.median(high_c)))
     prev = ""
-    for seg, p in zip(segments, pitches):
-        g_label = (seg.get("gender") or "").strip().lower()
-        if g_label not in ("male", "female"):
-            g_label = ""
-        if single:
+    for seg, p, g_label in zip(segments, pitches, labels):
+        if g_label:
+            g = g_label
+        elif single:
             g = single
         elif p > 0:
             if prev == "male" and p < boundary * hold:
                 g = "male"
             elif prev == "female" and p > boundary / hold:
                 g = "female"
-            elif boundary / hold <= p <= boundary * hold and g_label:
-                g = g_label
             else:
                 g = "male" if p < boundary else "female"
         else:
             # Too short or unclear to measure: keep the voice of the line before.
-            g = prev or g_label or "female"
+            g = prev or "female"
         seg["gender"] = g
         prev = g
 
