@@ -106,6 +106,29 @@ Settings: `GEMINI_ASR=off` uses the local speech model only; `GEMINI_ASR_CHUNK=4
 ### Male and female voices
 Each speech segment gets a voice that matches the speaker. Gemini returns the speaker gender for every segment. When it is missing (local model or Google engine), the app measures the base pitch of the speech in that line with a small numpy autocorrelation check: below 165 Hz is male, above is female. Male speech uses the male voice of the target language (for example `ta-IN-ValluvarNeural`, `en-US-AndrewNeural`), female speech uses the female voice (`ta-IN-PallaviNeural`, `en-US-JennyNeural`). Other languages with a male voice: Hindi, Malayalam, Sinhala, Bengali, Indonesian, Malay, Filipino, Thai, Vietnamese, Swahili, Arabic, French. Maori has a female voice only. The Google Cloud engine picks the voice by its `ssmlGender` field.
 
+### Free official voices: Azure Speech (optional, free tier)
+Edge TTS is free but unofficial. For an official Microsoft license at no cost, add an Azure Speech resource on the Free F0 tier. It gives 0.5 million neural characters a month (about 80,000 English words) and uses the same Microsoft neural voices the app already picks (for example `en-US-JennyNeural`, `en-US-AndrewNeural`, `ta-IN-PallaviNeural`).
+1. Sign in to https://portal.azure.com and create a **Speech service** resource (Create a resource → AI services → Speech).
+2. For Pricing tier choose **Free F0**. Pick a region near you, for example `centralindia`.
+3. After the resource is ready, open **Keys and Endpoint**. Copy **KEY 1** and the **Location/Region**.
+4. Put them in the local `.env` file (copy `.env.example` to `.env`):
+```text
+AZURE_SPEECH_KEY=your-azure-key
+AZURE_SPEECH_REGION=centralindia
+```
+Or set them in the shell before you start `run_windows.bat`:
+```powershell
+$env:AZURE_SPEECH_KEY="your-azure-key"
+$env:AZURE_SPEECH_REGION="centralindia"
+$env:DUBBING_TTS="auto"          # auto (default), azure or edge
+```
+What changes with Azure voices:
+- Each line goes to the official Azure Speech REST call with the same male/female voice the app already selects.
+- The free tier allows 20 voice requests per 60 seconds. The app sends up to `AZURE_TTS_RPM` (default 18) lines per minute to Azure. Extra lines, or lines that fail, use Edge TTS with the same voice, so the job never stops. The server log prints `Azure voice: N line(s) used the Edge TTS fallback (reason)`.
+- Azure asks for a phone number and a card to verify your identity when you sign up. A Free F0 resource does not charge you; when the monthly allowance is used up, Azure refuses requests and the app uses Edge TTS.
+- `DUBBING_TTS=edge` turns Azure voices off. The Google Cloud engine (`DUBBING_ENGINE=google`) has its own voices and is not changed by this setting.
+- The Speech resource itself is a Microsoft service with its own terms of use. Check them for your company before business use.
+
 ### Natural voice speed
 Each dubbed line plays at normal speaking speed. The app never slows a voice below normal speed. A line may use up to `DUB_EXTRA_TIME` seconds (default 1.0) from the pause after it, so a slightly longer translation still fits. If a line is still too long, the voice is sped up only as much as it needs, so no word is cut off. Normal lines stay near x1.0-1.3. The Gemini translation prompt also asks for short lines that fit the original speaking time. The server log prints one line per language, for example `Voice timing en: natural 13/23 lines, fastest x1.30, trimmed 0`. Set `DUB_HARD_TEMPO` (default 1.9) to change the speed-up limit; a lower value makes the voice slower but can cut the end of long lines.
 
@@ -133,6 +156,9 @@ For a GPU setup, install the appropriate CUDA/cuDNN dependencies and configure t
 ```text
 ocean_multilingual_dubbing/
   app/main.py
+  app/azure_tts.py
+  app/gemini_engine.py
+  app/google_engine.py
   app/kili_asr.py
   models/kili/onnx/  (downloaded on first run, not in git)
   static/index.html

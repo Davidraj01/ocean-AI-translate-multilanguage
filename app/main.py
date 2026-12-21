@@ -21,9 +21,9 @@ try:
 except ImportError:
     from app.kili_asr import OnnxASR as KiliASR
 try:
-    from . import google_engine, gemini_engine
+    from . import google_engine, gemini_engine, azure_tts
 except ImportError:
-    from app import google_engine, gemini_engine
+    from app import google_engine, gemini_engine, azure_tts
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -99,6 +99,17 @@ VOICE_EXTRA_TIME = max(0.0, float(os.getenv("DUB_EXTRA_TIME", "1.0")))
 # service account key. "local" uses the built-in models. "auto" picks Google when a key is set.
 ENGINE_ENV = os.getenv("DUBBING_ENGINE", "auto").strip().lower()
 ENGINE = ENGINE_ENV if ENGINE_ENV in ("google", "local") else ("google" if google_engine.available() else "local")
+# Voice service (when the Google engine is off): Azure Speech with an official key, or the
+# free Edge TTS route. "auto" uses Azure when AZURE_SPEECH_KEY and AZURE_SPEECH_REGION are set.
+TTS_ENV = os.getenv("DUBBING_TTS", "auto").strip().lower()
+if ENGINE == "google":
+    TTS_ENGINE = "google"
+elif TTS_ENV == "azure":
+    TTS_ENGINE = "azure" if azure_tts.available() else "edge"
+elif TTS_ENV == "edge":
+    TTS_ENGINE = "edge"
+else:
+    TTS_ENGINE = "azure" if azure_tts.available() else "edge"
 # Translator: Google Cloud (paid, with the Google engine), Gemini free API key when set,
 # else the free Google Translate web call. Gemini reads the whole transcript, so the
 # translation keeps context (much better for Tamil -> English).
@@ -859,6 +870,7 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
         tts_sem = asyncio.Semaphore(TTS_CONCURRENCY)
         tts_files = {code: {} for code in target_codes}
         failures = []
+        azure_fallbacks = []
 
         async def dub_segment(code, n, text, gender, path=None):
             mp3 = path or (work / f"{code}_{n}.mp3")
@@ -877,6 +889,23 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
                                 timeout=30,
                             )
                             mp3.write_bytes(audio_bytes)
+                        elif TTS_ENGINE == "azure":
+                            # Official Azure Speech voice. If Azure fails or the free-tier rate
+                            # limit is reached, the same line uses Edge TTS with the same voice.
+                            voice = voice_for(code, gender)
+                            try:
+                                audio_bytes = await asyncio.wait_for(
+                                    asyncio.to_thread(azure_tts.synthesize, text, voice),
+                                    timeout=30,
+                                )
+                            except Exception as e:
+                                azure_fallbacks.append(str(e))
+                                await asyncio.wait_for(
+                                    edge_tts.Communicate(text, voice).save(str(mp3)),
+                                    timeout=12,
+                                )
+                            else:
+                                mp3.write_bytes(audio_bytes)
                         else:
                             await asyncio.wait_for(
                                 edge_tts.Communicate(text, voice_for(code, gender)).save(str(mp3)),
@@ -900,6 +929,8 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
 
         loop.run_until_complete(dub_all())
         loop.close()
+        if azure_fallbacks:
+            print(f"Azure voice: {len(azure_fallbacks)} line(s) used the Edge TTS fallback ({azure_fallbacks[0]})", flush=True)
         check_cancel()
         if failures:
             raise RuntimeError(failures[0])
@@ -1096,7 +1127,7 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
 
         elapsed = time.time() - started
         voice_counts = {"male": sum(1 for s in transcript if s.get("gender") == "male"), "female": sum(1 for s in transcript if s.get("gender") != "male")}
-        jobs[job_id] = {"status":"done","progress":f"Ready to download ({elapsed:.1f}s)","download":f"/api/download/{job_id}","languages":[LANGUAGES[c]["name"] for c in target_codes],"voices":voice_counts,"elapsed_seconds":round(elapsed,1),"engine":ENGINE,"translator":TRANSLATOR,"preview":{"video":f"/api/preview/{job_id}/video.mp4","tracks":tracks}}
+        jobs[job_id] = {"status":"done","progress":f"Ready to download ({elapsed:.1f}s)","download":f"/api/download/{job_id}","languages":[LANGUAGES[c]["name"] for c in target_codes],"voices":voice_counts,"elapsed_seconds":round(elapsed,1),"engine":ENGINE,"tts":TTS_ENGINE,"translator":TRANSLATOR,"preview":{"video":f"/api/preview/{job_id}/video.mp4","tracks":tracks}}
         # Do not keep the uploaded video or the temporary voice files on disk.
         Path(input_path).unlink(missing_ok=True)
         shutil.rmtree(work, ignore_errors=True)
