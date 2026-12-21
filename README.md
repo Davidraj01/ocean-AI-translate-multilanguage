@@ -85,7 +85,10 @@ $env:GEMINI_THINKING="low"                  # optional, low (default) keeps batc
 The default model `gemini-3.5-flash-lite` with low thinking translates 5 lines in about 4 seconds. `gemini-3.8-flash` gives slightly richer wording but is slower and is often busy (503) on the free tier; the app then retries it with short waits and moves to the next model.
 `.env` is read when the app starts. A variable already set in the shell wins over `.env`. `.env` is in `.gitignore`, so it is not committed. Never paste keys in chat, issues or screenshots.
 What changes with the Gemini translator:
-- All subtitle segments go to Gemini in batches with the full transcript as context. Output is JSON, so segment order and timing stay the same.
+- All subtitle segments go to Gemini in batches with the full transcript as context. Long videos send the lines around each batch, so the nearest context is always kept. Output is JSON, so segment order and timing stay the same.
+- Accuracy review: after translation, a second Gemini pass reads each original line next to its translation and fixes wrong meaning, dropped negation, names, numbers, idioms and inconsistent terms. Good lines stay the same. A failed review keeps the first result. This adds one more cloud call per batch (about 5-15 s for a 5-minute video).
+- Accuracy rules in the prompts: keep facts, numbers and negation exact; translate idioms by meaning; use one term for a repeated word; do not leave source-script words in the line.
+- No machine translation is 100% exact. For the highest accuracy, add context in the spoken-language selector (pick Tamil instead of Auto) and read the subtitles once after the job.
 - If Gemini fails (quota, network, bad key), the app logs the reason and uses the free Google Translate fallback. The job does not stop.
 - Free-tier limits apply (requests per minute and per day). Long videos use more requests.
 - Set `DUBBING_TRANSLATOR=google|gemini|free` to force one translator. Default `auto` picks Google Cloud when the Google engine is on, else Gemini when a key is set, else free Google Translate.

@@ -940,6 +940,29 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
             translations["en"] = [polish_translation(t, "en") for t in refine_english(translations["en"], texts, tr_texts, source_lang, set_progress)]
             check_cancel()
 
+        # Second accuracy pass: Gemini compares every translated line with the source line and
+        # fixes wrong meaning, names, numbers, idioms and terms. A failed check keeps the first
+        # result, so the job never stops because of the review step.
+        if TRANSLATOR == "gemini" and gemini_engine.available() and translations:
+            review_codes = [c for c in translations if c != source_lang]
+            if review_codes:
+                set_progress("Checking translation accuracy with Gemini")
+
+                def review_one(code):
+                    try:
+                        fixed = gemini_engine.review_segments(tr_texts, translations[code], code, source_lang, line_secs)
+                    except Exception as e:
+                        print(f"Gemini accuracy review skipped ({code}): {e}", flush=True)
+                        return
+                    if len(fixed) == len(translations[code]):
+                        changed = sum(1 for a, b in zip(translations[code], fixed) if a != b)
+                        translations[code] = [polish_translation(t, code) for t in fixed]
+                        print(f"Gemini accuracy review ({code}): improved {changed} of {len(fixed)} lines", flush=True)
+
+                with ThreadPoolExecutor(max_workers=max(1, min(len(review_codes), 4))) as tp:
+                    list(tp.map(review_one, review_codes))
+                check_cancel()
+
         # Generate all voice segments in parallel with a timeout so a stuck request cannot stall the job.
         set_progress(f"Generating voices for {len(target_codes)} language(s)")
         loop = asyncio.new_event_loop()
