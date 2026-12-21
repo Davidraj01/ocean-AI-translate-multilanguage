@@ -4,5 +4,6 @@ __pycache__/
 uploads/*
 outputs/*
 models/
+.env
 !uploads/.gitkeep
 !outputs/.gitkeep

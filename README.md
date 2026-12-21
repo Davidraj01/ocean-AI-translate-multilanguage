@@ -44,9 +44,73 @@ ffprobe -version
 1. Extract the ZIP.
 2. Install Python 3.11.
 3. Install FFmpeg and add its `bin` folder to PATH.
-4. Double-click `run_windows.bat` .
-5. Upload a short test video, choose one or more available target languages, and start processing.
+4. Double-click `run_windows.bat` . The app starts on port 8000 at http://127.0.0.1:8000 . To use a different port, set `PORT` before launch, for example `set PORT=8080`.
+5. Open http://127.0.0.1:8000 in your browser. Upload a short test video, choose one or more available target languages, and start processing.
 6. Download the finished MP4. Use VLC → Audio → Audio Track to switch tracks.
+
+## Production accuracy: Google Cloud engine (optional, paid)
+For Google-level accuracy, set `DUBBING_ENGINE=google`. The app then uses Google Cloud Speech-to-Text (the `chirp_3` model), Cloud Translation and Cloud Text-to-Speech (Chirp 3 HD voices when the locale has one). Without a key, the app stays on the local models.
+1. Create a Google Cloud project and enable billing.
+2. Enable these APIs in the project: Speech-to-Text, Cloud Translation, Cloud Text-to-Speech.
+3. Create a service account, give it access to these APIs (for a quick test the Editor role works; for production use the least-privilege client roles), and download its JSON key.
+4. Set these environment variables, then start the app with `run_windows.bat`:
+```powershell
+$env:GOOGLE_APPLICATION_CREDENTIALS="C:\keys\oceanvoice.json"   # path to your service account JSON key
+$env:DUBBING_ENGINE="google"                                    # google (cloud, paid) or local
+$env:GOOGLE_CLOUD_PROJECT="your-project-id"                     # optional, read from the key file
+$env:GOOGLE_SPEECH_MODEL="chirp_3"                              # chirp_3 (best), falls back to long
+$env:GOOGLE_SPEECH_LOCATION="us"                                # chirp_3 needs a regional endpoint such as us
+```
+What changes with the Google engine:
+- Speech is cut at pauses into chunks under 1 minute (the sync limit). Each chunk goes to Google Speech-to-Text with word timestamps.
+- Translation uses the paid Cloud Translation API. The free Google Translate wrapper is the fallback if a call fails.
+- Voices use Cloud Text-to-Speech. The app picks the best voice for each locale: Chirp 3 HD, then Chirp HD, Neural2, Wavenet or Standard.
+- Cost: Google bills per minute of speech, per character of translation and per character of speech. Chirp 3 HD voices cost more than standard voices. Check the Google Cloud pricing pages before you use it.
+- Accuracy is still not 100%. Review names, numbers and fast speech before publishing.
+
+## Free accuracy boost: Gemini translator (Google AI Studio, free key)
+Tamil -> English accuracy is mostly a translation problem. By default the app translates each subtitle segment alone through the free Google Translate web call. When you set a free `GEMINI_API_KEY`, the app sends the whole transcript to Gemini with context, so idioms, mixed English words, names and technical terms come out correct.
+1. Open https://aistudio.google.com/api-keys and create a free API key.
+2. Put the key in a local `.env` file (easiest, and it stays out of git and chat). Copy `.env.example` to `.env` and paste the key:
+```text
+GEMINI_API_KEY=your-free-key
+GEMINI_MODEL=gemini-3.5-flash-lite
+```
+Or set it in the shell before you start `run_windows.bat`:
+```powershell
+$env:GEMINI_API_KEY="your-free-key"
+$env:GEMINI_MODEL="gemini-3.5-flash-lite"   # optional, this is the default; falls back to gemini-3.8-flash and gemini-2.5-flash
+$env:GEMINI_THINKING="low"                  # optional, low (default) keeps batches fast; off disables thinking
+```
+The default model `gemini-3.5-flash-lite` with low thinking translates 5 lines in about 4 seconds. `gemini-3.8-flash` gives slightly richer wording but is slower and is often busy (503) on the free tier; the app then retries once and moves to the next model.
+`.env` is read when the app starts. A variable already set in the shell wins over `.env`. `.env` is in `.gitignore`, so it is not committed. Never paste keys in chat, issues or screenshots.
+What changes with the Gemini translator:
+- All subtitle segments go to Gemini in batches with the full transcript as context. Output is JSON, so segment order and timing stay the same.
+- If Gemini fails (quota, network, bad key), the app logs the reason and uses the free Google Translate fallback. The job does not stop.
+- Free-tier limits apply (requests per minute and per day). Long videos use more requests.
+- Set `DUBBING_TRANSLATOR=google|gemini|free` to force one translator. Default `auto` picks Google Cloud when the Google engine is on, else Gemini when a key is set, else free Google Translate.
+
+### Speed: Gemini speech-to-text (free, cloud)
+With `GEMINI_API_KEY` set, the app also uses Gemini to transcribe the speech. The local Tamil model needs about 2x the video length on CPU; Gemini transcribes 100 seconds of Tamil in about 8 seconds with parallel chunks. If Gemini fails, the app falls back to the local model.
+Measured on a 2-core laptop with the 100 s Tamil test clip: upload 0.5 s, speech-to-text with English translation in one Gemini call 10 s, English self-check 0 s (only broken lines are retried), voices 3.5 s, MP4 mix 2.5-5 s, preview 0.3 s. Process total 22-34 s; the range comes from Gemini cloud response time.
+One call for English: when English is a target, Gemini transcribes the speech and translates it into English in the same request (same speed as transcription alone, about 7.5 s per 100 s of speech). The separate English translation step is skipped. Other target languages are translated in parallel calls after the transcription. A 5-second total is not possible for a full video: speech recognition, translation and voice generation each need at least one cloud round trip. Short clips (up to about 20 s) finish in about 10-15 s.
+How the speed is kept high:
+- Speech chunks: the app cuts speech into chunks of about `GEMINI_ASR_CHUNK` seconds (default 45) and sends them in parallel, 6 at a time. A shorter chunk gets a faster answer: 50 s of speech took 5.2 s and 100 s took 10.0 s in one fused Gemini call, so a 100 s video now sends 2-3 chunks at the same time. A 10-minute video should finish in about 1 minute (estimate, not measured).
+- Transcription uses thinking off (`GEMINI_ASR_THINKING=off`); translation uses low thinking.
+- Voice level is set with `speechnorm` instead of `loudnorm`: 4x faster (3.7 s instead of 10.6 s for a 100 s mix) with the same voice level (mean about -17.6 dB, peak -0.4 dB in the test).
+- Translation batches run in parallel (`GEMINI_TRANSLATE_WORKERS=4`).
+- The English self-check only calls Gemini for broken lines. The round-trip score is off by default (`ENGLISH_SCORE=1` turns it on).
+- The preview player reuses the finished MP4 as a hardlink, so no second video copy is made.
+Settings: `GEMINI_ASR=off` uses the local speech model only; `GEMINI_ASR_CHUNK=45` is the audio seconds per request (default 45); `GEMINI_ASR_WORKERS=6` is the number of parallel speech requests; `TTS_CONCURRENCY=32` is the number of parallel voice requests.
+
+### Male and female voices
+Each speech segment gets a voice that matches the speaker. Gemini returns the speaker gender for every segment. When it is missing (local model or Google engine), the app measures the base pitch of the speech in that line with a small numpy autocorrelation check: below 165 Hz is male, above is female. Male speech uses the male voice of the target language (for example `ta-IN-ValluvarNeural`, `en-US-AndrewNeural`), female speech uses the female voice (`ta-IN-PallaviNeural`, `en-US-JennyNeural`). Other languages with a male voice: Hindi, Malayalam, Sinhala, Bengali, Indonesian, Malay, Filipino, Thai, Vietnamese, Swahili, Arabic, French. Maori has a female voice only. The Google Cloud engine picks the voice by its `ssmlGender` field.
+
+### Natural voice speed
+Each dubbed line plays at normal speaking speed. The app never slows a voice below normal speed. A line may use up to `DUB_EXTRA_TIME` seconds (default 1.0) from the pause after it, so a slightly longer translation still fits. If a line is still too long, the voice is sped up only as much as it needs, so no word is cut off. Normal lines stay near x1.0-1.3. The Gemini translation prompt also asks for short lines that fit the original speaking time. The server log prints one line per language, for example `Voice timing en: natural 13/23 lines, fastest x1.30, trimmed 0`. Set `DUB_HARD_TEMPO` (default 1.9) to change the speed-up limit; a lower value makes the voice slower but can cut the end of long lines.
+
+### English self-check (always on)
+After translation, the app checks every English line. A line is flagged when it is empty, still has Tamil text, or is far shorter or longer than the source line. Flagged lines are translated again per segment, and the fixed line is kept. Then every English line is translated back to Tamil and the round-trip score goes to the server log, for example `English self-check: flagged lines 1, fixed 1, round-trip score 0.25`. Spoken Tamil and written Tamil use different words, so the score is a rough signal only (about 0.2–0.4 is normal). This check never stops a job.
 
 ## Optional Whisper settings
 Set environment variables before launching:

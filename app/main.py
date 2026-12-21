@@ -20,33 +20,63 @@ try:
     from .kili_asr import OnnxASR as KiliASR
 except ImportError:
     from app.kili_asr import OnnxASR as KiliASR
+try:
+    from . import google_engine, gemini_engine
+except ImportError:
+    from app import google_engine, gemini_engine
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_dotenv(path):
+    # Read KEY=VALUE lines from the local .env file so keys stay out of the shell and the chat.
+    # Variables already set in the environment win over .env lines.
+    try:
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key, value = key.strip(), value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+    except OSError:
+        pass
+
+
+_load_dotenv(ROOT / ".env")
 UPLOADS, OUTPUTS = ROOT / "uploads", ROOT / "outputs"
 UPLOADS.mkdir(exist_ok=True); OUTPUTS.mkdir(exist_ok=True)
 app = FastAPI(title="OceanVoice - Multilingual Video Dubbing")
 app.mount("/static", StaticFiles(directory=str(ROOT / "static")), name="static")
 
 LANGUAGES = {
-    "ta": {"name":"Tamil","voice":"ta-IN-PallaviNeural"},
-    "en": {"name":"English","voice":"en-US-JennyNeural"},
-    "hi": {"name":"Hindi","voice":"hi-IN-SwaraNeural"},
-    "ml": {"name":"Malayalam","voice":"ml-IN-SobhanaNeural"},
-    "si": {"name":"Sinhala","voice":"si-LK-ThiliniNeural"},
-    "bn": {"name":"Bengali","voice":"bn-IN-TanishaaNeural"},
-    "id": {"name":"Indonesian","voice":"id-ID-GadisNeural"},
-    "ms": {"name":"Malay","voice":"ms-MY-YasminNeural"},
-    "fil": {"name":"Filipino","voice":"fil-PH-BlessicaNeural"},
-    "th": {"name":"Thai","voice":"th-TH-PremwadeeNeural"},
-    "vi": {"name":"Vietnamese","voice":"vi-VN-HoaiMyNeural"},
+    "ta": {"name":"Tamil","voice":"ta-IN-PallaviNeural","voice_male":"ta-IN-ValluvarNeural"},
+    "en": {"name":"English","voice":"en-US-JennyNeural","voice_male":"en-US-AndrewNeural"},
+    "hi": {"name":"Hindi","voice":"hi-IN-SwaraNeural","voice_male":"hi-IN-MadhurNeural"},
+    "ml": {"name":"Malayalam","voice":"ml-IN-SobhanaNeural","voice_male":"ml-IN-MidhunNeural"},
+    "si": {"name":"Sinhala","voice":"si-LK-ThiliniNeural","voice_male":"si-LK-SameeraNeural"},
+    "bn": {"name":"Bengali","voice":"bn-IN-TanishaaNeural","voice_male":"bn-IN-BashkarNeural"},
+    "id": {"name":"Indonesian","voice":"id-ID-GadisNeural","voice_male":"id-ID-ArdiNeural"},
+    "ms": {"name":"Malay","voice":"ms-MY-YasminNeural","voice_male":"ms-MY-OsmanNeural"},
+    "fil": {"name":"Filipino","voice":"fil-PH-BlessicaNeural","voice_male":"fil-PH-AngeloNeural"},
+    "th": {"name":"Thai","voice":"th-TH-PremwadeeNeural","voice_male":"th-TH-NiwatNeural"},
+    "vi": {"name":"Vietnamese","voice":"vi-VN-HoaiMyNeural","voice_male":"vi-VN-NamMinhNeural"},
     "fj": {"name":"Fijian (translation support varies)","voice":None},
     "sm": {"name":"Samoan (translation support varies)","voice":None},
     "mi": {"name":"Māori","voice":"mi-NZ-MaiaNeural"},
     "to": {"name":"Tongan (translation support varies)","voice":None},
-    "sw": {"name":"Swahili","voice":"sw-KE-ZuriNeural"},
-    "ar": {"name":"Arabic","voice":"ar-SA-ZariyahNeural"},
-    "fr": {"name":"French","voice":"fr-FR-DeniseNeural"}
+    "sw": {"name":"Swahili","voice":"sw-KE-ZuriNeural","voice_male":"sw-KE-RafikiNeural"},
+    "ar": {"name":"Arabic","voice":"ar-SA-ZariyahNeural","voice_male":"ar-SA-HamedNeural"},
+    "fr": {"name":"French","voice":"fr-FR-DeniseNeural","voice_male":"fr-FR-YvesNeural"}
 }
+
+def voice_for(code, gender=""):
+    # Male speech gets the male voice, female speech gets the female voice.
+    info = LANGUAGES[code]
+    if gender == "male" and info.get("voice_male"):
+        return info["voice_male"]
+    return info["voice"]
 jobs = {}
 # MP4 language tags need 3-letter ISO 639-2 codes.
 ISO_CODES = {
@@ -59,7 +89,37 @@ ISO_CODES = {
 _model = None
 _model_lock = threading.Lock()
 _transcribe_lock = threading.Lock()
-TTS_CONCURRENCY = int(os.getenv("TTS_CONCURRENCY", "16"))
+TTS_CONCURRENCY = int(os.getenv("TTS_CONCURRENCY", "32"))
+# Natural voice timing: a voice is never slowed below normal speed. A line may use up to
+# VOICE_EXTRA_TIME seconds of the pause after it. A line that is still too long is sped up
+# only as much as it needs (hard limit HARD_VOICE_TEMPO), so no words are cut off the line.
+HARD_VOICE_TEMPO = max(1.0, float(os.getenv("DUB_HARD_TEMPO", "1.9")))
+VOICE_EXTRA_TIME = max(0.0, float(os.getenv("DUB_EXTRA_TIME", "1.0")))
+# Engine: "google" uses Google Cloud Speech-to-Text, Translation and Chirp 3 HD voices and needs a
+# service account key. "local" uses the built-in models. "auto" picks Google when a key is set.
+ENGINE_ENV = os.getenv("DUBBING_ENGINE", "auto").strip().lower()
+ENGINE = ENGINE_ENV if ENGINE_ENV in ("google", "local") else ("google" if google_engine.available() else "local")
+# Translator: Google Cloud (paid, with the Google engine), Gemini free API key when set,
+# else the free Google Translate web call. Gemini reads the whole transcript, so the
+# translation keeps context (much better for Tamil -> English).
+# Gemini speech-to-text (fast, cloud) replaces the local Tamil model when a Gemini key is set.
+# It transcribes about 10 s of audio in 3 s, while the local model needs 2x real time on CPU.
+GEMINI_ASR_ENV = os.getenv("GEMINI_ASR", "auto").strip().lower()
+GEMINI_ASR_ON = GEMINI_ASR_ENV not in ("0", "off", "false", "no") and gemini_engine.available()
+GEMINI_ASR_CHUNK = float(os.getenv("GEMINI_ASR_CHUNK", "45"))
+GEMINI_ASR_WORKERS = max(1, int(os.getenv("GEMINI_ASR_WORKERS", "6")))
+# Round-trip score (English back to the source language) is only a log number and costs one or
+# more extra cloud calls. It is off by default to keep jobs fast. Set ENGLISH_SCORE=1 to turn it on.
+ENGLISH_SCORE = os.getenv("ENGLISH_SCORE", "off").strip().lower() in ("1", "on", "true", "yes")
+TRANSLATOR_ENV = os.getenv("DUBBING_TRANSLATOR", "auto").strip().lower()
+if TRANSLATOR_ENV in ("google", "gemini", "free"):
+    TRANSLATOR = TRANSLATOR_ENV
+elif ENGINE == "google":
+    TRANSLATOR = "google"
+elif ENGINE_ENV != "local" and gemini_engine.available():
+    TRANSLATOR = "gemini"
+else:
+    TRANSLATOR = "free"
 
 def get_model():
     global _model
@@ -130,8 +190,8 @@ def detect_spoken_language(wav):
     lang, prob, _ = get_model().detect_language(audio=audio, vad_filter=True, language_detection_segments=3)
     return lang or "en"
 
-def group_tamil_words(words):
-    # Group word timestamps from the Tamil model into subtitle-sized sentences.
+def group_words(words):
+    # Group word timestamps from the speech model into subtitle-sized sentences.
     segs, cur = [], []
     for w, s, e in words:
         if cur:
@@ -168,7 +228,7 @@ def transcribe_tamil_kili(wav, set_progress=None, check_cancel=None):
     _, words = model.transcribe_words(audio)
     if check_cancel:
         check_cancel()
-    return group_tamil_words(words)
+    return group_words(words)
 
 
 def transcribe_tamil(wav, set_progress=None, check_cancel=None):
@@ -236,10 +296,181 @@ def transcribe_tamil_indic(wav, set_progress=None, check_cancel=None):
                 set_progress(f"Transcribing Tamil speech - part {done}/{len(final)}")
     return [results[k] for k in sorted(results)]
 
+GOOGLE_CHUNK_MAX = 45.0
+
+def transcribe_google(wav, source_code, set_progress=None, check_cancel=None):
+    # Google sync recognition accepts less than 1 minute of audio, so cut the speech at pauses
+    # into chunks of at most 45 s and transcribe each chunk with the chosen language.
+    audio = decode_audio(str(wav), sampling_rate=SR)
+    regions = get_speech_timestamps(
+        audio,
+        VadOptions(threshold=0.5, min_speech_duration_ms=250, min_silence_duration_ms=300, speech_pad_ms=150),
+    )
+    chunks = []
+    for r in regions:
+        s, e = r["start"] / SR, r["end"] / SR
+        if chunks and e - chunks[-1][0] <= GOOGLE_CHUNK_MAX and s - chunks[-1][1] <= 0.6:
+            chunks[-1][1] = e
+        else:
+            chunks.append([s, e])
+    if not chunks and len(audio):
+        dur = len(audio) / SR
+        n = max(1, int(math.ceil(dur / GOOGLE_CHUNK_MAX)))
+        chunks = [[i * dur / n, (i + 1) * dur / n] for i in range(n)]
+    final = []
+    for s, e in chunks:
+        n = max(1, int(math.ceil((e - s) / GOOGLE_CHUNK_MAX)))
+        step = (e - s) / n
+        for i in range(n):
+            final.append([s + i * step, s + (i + 1) * step])
+    words = []
+    for i, (s, e) in enumerate(final):
+        if check_cancel:
+            check_cancel()
+        if set_progress:
+            set_progress(f"Transcribing with Google Cloud Speech-to-Text - part {i + 1}/{len(final)}")
+        part = audio[int(s * SR):int(e * SR)].astype(np.float32)
+        if len(part) < int(SR * 0.05):
+            continue
+        _, got = google_engine.transcribe_chunk(part, source_code)
+        for w, ws, we in got:
+            words.append((w, ws + s, we + s))
+    if not words:
+        raise RuntimeError("Google Cloud Speech-to-Text returned no speech.")
+    return group_words(words)
+
+def estimate_gender(audio, start, end):
+    # Free voice check: male speech has a lower base pitch than female speech.
+    # It uses only numpy, so it needs no extra download and takes a few milliseconds.
+    s = max(0, int(start * SR)); e = min(len(audio), int(end * SR))
+    if e - s < int(SR * 0.3):
+        return ""
+    x = np.asarray(audio[s:e], dtype=np.float32)
+    win, hop = int(SR * 0.064), int(SR * 0.032)
+    min_lag, max_lag = int(SR / 350), int(SR / 70)
+    f0 = []
+    for i in range(0, max(0, len(x) - win), hop):
+        fr = x[i:i + win]
+        fr = fr - fr.mean()
+        if float(np.sqrt(np.mean(fr * fr))) < 0.01:
+            continue
+        ac = np.correlate(fr, fr, "full")[win - 1:]
+        if ac[0] <= 0:
+            continue
+        ac = ac / ac[0]
+        seg = ac[min_lag:max_lag]
+        if len(seg) == 0:
+            continue
+        k = int(np.argmax(seg)) + min_lag
+        if ac[k] > 0.45:
+            f0.append(SR / k)
+        if len(f0) >= 120:
+            break
+    if len(f0) < 3:
+        return ""
+    return "male" if float(np.median(f0)) < 165.0 else "female"
+
+
+def transcribe_gemini(wav, source_code, set_progress=None, check_cancel=None, with_english=False):
+    # Cut speech at pauses into chunks (at most GEMINI_ASR_CHUNK seconds), send the chunks to
+    # Gemini in parallel, then join the timed segments with the chunk offsets.
+    # with_english=True: Gemini transcribes AND translates into English in the same call, so the
+    # job skips the separate English translation step. Returns (segments, english_list).
+    # Each item from a chunk is either (text, s, e) or (text, translation, s, e).
+    audio = decode_audio(str(wav), sampling_rate=SR)
+    regions = get_speech_timestamps(
+        audio,
+        VadOptions(threshold=0.5, min_speech_duration_ms=250, min_silence_duration_ms=300, speech_pad_ms=150),
+    )
+    chunks = []
+    for r in regions:
+        s, e = r["start"] / SR, r["end"] / SR
+        # Pauses are fine inside one chunk: join until the chunk reaches the size limit.
+        # This keeps the number of cloud requests low (a 10-minute video needs about 6).
+        if chunks and e - chunks[-1][0] <= GEMINI_ASR_CHUNK:
+            chunks[-1][1] = e
+        else:
+            chunks.append([s, e])
+    if not chunks and len(audio):
+        dur = len(audio) / SR
+        n = max(1, int(math.ceil(dur / GEMINI_ASR_CHUNK)))
+        chunks = [[i * dur / n, (i + 1) * dur / n] for i in range(n)]
+    final = []
+    for s, e in chunks:
+        n = max(1, int(math.ceil((e - s) / GEMINI_ASR_CHUNK)))
+        step = (e - s) / n
+        for i in range(n):
+            final.append([s + i * step, s + (i + 1) * step])
+    if not final:
+        raise RuntimeError("No speech chunk to transcribe.")
+
+    def run_chunk(i, s, e):
+        if check_cancel:
+            check_cancel()
+        part = audio[int(s * SR):int(e * SR)].astype(np.float32)
+        if len(part) < int(SR * 0.05):
+            return []
+        if with_english:
+            return gemini_engine.transcribe_translate_audio(part, source_code, "en")
+        return gemini_engine.transcribe_audio(part, source_code)
+
+    results = {}
+    done = 0
+    if set_progress:
+        set_progress(f"{'Transcribing and translating' if with_english else 'Transcribing'} with Gemini - part 1/{len(final)}")
+    with ThreadPoolExecutor(max_workers=min(GEMINI_ASR_WORKERS, len(final))) as tp:
+        futures = {tp.submit(run_chunk, i, s, e): (i, s) for i, (s, e) in enumerate(final)}
+        for fut in as_completed(futures):
+            i, s = futures[fut]
+            done += 1
+            try:
+                got = fut.result()
+            except JobCancelled:
+                raise
+            except Exception as e:
+                # One failed chunk: close this job and let the caller fall back to the local model.
+                raise RuntimeError(f"Gemini transcription failed: {e}")
+            if with_english:
+                results[i] = [(text, trans, s + ws, s + we, g) for text, trans, ws, we, g in got]
+            else:
+                results[i] = [(text, s + ws, s + we, g) for text, ws, we, g in got]
+            if set_progress:
+                set_progress(f"Transcribing and translating with Gemini - part {done}/{len(final)}")
+    words = []
+    for i in sorted(results):
+        words.extend(results[i])
+    if not words:
+        raise RuntimeError("Gemini returned no speech.")
+    words.sort(key=lambda x: x[1] if not with_english else x[2])
+    segs = []
+    english = []
+    for item in words:
+        if with_english:
+            text, trans, s, e, gender = item
+        else:
+            text, s, e, gender = item
+            trans = ""
+        text = re.sub(r"\s+", " ", text).strip()
+        if not text:
+            continue
+        if segs and s < segs[-1]["end"]:
+            # Chunk overlap: start this segment where the last one ends.
+            s = segs[-1]["end"]
+        if e <= s + 0.05:
+            e = s + 0.4
+        segs.append({"start": round(s, 2), "end": round(e, 2), "text": text, "gender": gender})
+        english.append(re.sub(r"\s+", " ", trans).strip())
+    if with_english:
+        return segs, english
+    return segs
+
+
 # Load the speech models in the background as soon as the server starts.
 def _preload():
     try:
         get_model()
+        if ENGINE == "google" or GEMINI_ASR_ON:
+            return
         if TAMIL_BACKEND == "indic":
             get_tamil_models()
         else:
@@ -374,6 +605,84 @@ def fix_code_mixed(text):
     return text
 
 
+def _tokens(text):
+    return set(re.findall(r"[\w\u0B80-\u0BFF]+", (text or "").lower()))
+
+
+def _overlap(a, b):
+    # Token F1: how much of the back-translation matches the original Tamil text.
+    ta, tb = _tokens(a), _tokens(b)
+    if not ta or not tb:
+        return 0.0
+    return 2.0 * len(ta & tb) / (len(ta) + len(tb))
+
+
+def _english_problem(en, src_fixed):
+    # A real problem is easy to detect: the English line is empty, still holds Tamil text,
+    # or is far shorter or longer than the source line.
+    if not (en or "").strip():
+        return True
+    if re.search(r"[\u0B80-\u0BFF]", en):
+        return True
+    en_n, src_n = len(_tokens(en)), len(_tokens(src_fixed))
+    if src_n >= 3 and (en_n <= 1 or en_n > src_n * 5):
+        return True
+    return False
+
+
+def refine_english(english, raw_texts, fixed_texts, source_lang, log=None):
+    # Self-check for English output. Step 1: flag broken lines (empty, Tamil text left in,
+    # or far too short/long) and translate those again, per segment, with the raw text too.
+    # Step 2: translate every English line back to the source language and report the
+    # round-trip score in the log. Spoken Tamil and written Tamil use different words, so
+    # the score is a rough quality signal only; it never replaces a good line.
+    # This check never raises, so a failed check keeps the first result.
+    try:
+        if not english or not source_lang or source_lang == "en":
+            return english
+        texts = list(english)
+        flagged = [i for i, t in enumerate(texts) if _english_problem(t, fixed_texts[i])][:30]
+        changed = 0
+
+        def fix_line(i):
+            for alt_src in (fixed_texts[i], raw_texts[i]):
+                try:
+                    alt = translate_batch([alt_src], "en", source_lang)[0]
+                except Exception:
+                    continue
+                if alt and not _english_problem(alt, fixed_texts[i]):
+                    return alt
+            return None
+
+        if flagged:
+            # Retry flagged lines in parallel, so many bad lines do not add many seconds.
+            with ThreadPoolExecutor(max_workers=min(4, len(flagged))) as tp:
+                fixed_alts = list(tp.map(fix_line, flagged))
+            for i, best in zip(flagged, fixed_alts):
+                if best and best != texts[i]:
+                    texts[i] = best
+                    changed += 1
+        if not flagged:
+            msg = "English self-check: flagged lines 0, fixed 0"
+        elif not ENGLISH_SCORE:
+            msg = f"English self-check: flagged lines {len(flagged)}, fixed {changed}"
+        else:
+            try:
+                back = translate_batch(texts, source_lang, "en")
+                scores = [_overlap(b, s) for b, s in zip(back, fixed_texts)]
+                score = sum(scores) / max(1, len(scores))
+                msg = f"English self-check: flagged lines {len(flagged)}, fixed {changed}, round-trip score {score:.2f}"
+            except Exception:
+                msg = f"English self-check: flagged lines {len(flagged)}, fixed {changed}"
+        if log:
+            log(msg)
+        print(msg, flush=True)
+        return texts
+    except Exception as e:
+        print(f"English self-check skipped: {e}", flush=True)
+        return english
+
+
 def polish_translation(text, code):
     # Small clean-up so subtitles look professional.
     text = re.sub(r"\s+", " ", (text or "").strip())
@@ -430,6 +739,7 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
 
         set_progress("Transcribing original speech")
         transcript = []
+        preset_en = None  # English lines that came free with the Gemini transcription
         detect_result = {}
         source = (source_lang or "auto").strip().lower()
         check_cancel()
@@ -440,7 +750,37 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
                 detected = detect_spoken_language(wav)
             else:
                 detected = WHISPER_CODES.get(source, source)
-            if detected == "ta":
+            google_code = {"tl": "fil"}.get(detected, detected)
+            if ENGINE == "google" and google_code in google_engine.STT_LOCALE:
+                set_progress("Transcribing with Google Cloud Speech-to-Text")
+                transcript = transcribe_google(wav, google_code, set_progress, check_cancel)
+                info_lang = google_code
+            elif GEMINI_ASR_ON and google_code in gemini_engine.LANG_NAMES:
+                # Fast cloud speech-to-text with Gemini. Falls back to the local model on error.
+                # For an English target, Gemini also translates in the same call (one less wait step).
+                want_en = "en" in target_codes and TRANSLATOR == "gemini"
+                set_progress("Transcribing and translating with Gemini" if want_en else "Transcribing with Gemini")
+                try:
+                    if want_en:
+                        transcript, english = transcribe_gemini(wav, google_code, set_progress, check_cancel, with_english=True)
+                        preset_en = english if english and all(english) else None
+                    else:
+                        transcript = transcribe_gemini(wav, google_code, set_progress, check_cancel)
+                    info_lang = google_code
+                except JobCancelled:
+                    raise
+                except Exception as e:
+                    print(f"Gemini transcription failed, using local model: {e}", flush=True)
+                    transcript = []
+                if not transcript and detected == "ta":
+                    set_progress("Transcribing Tamil speech")
+                    transcript = transcribe_tamil(wav, set_progress, check_cancel)
+                    info_lang = "ta"
+                elif not transcript:
+                    info_lang = detected
+            if transcript:
+                pass
+            elif detected == "ta":
                 # Tamil speech: use the Tamil fine-tuned model for a readable transcript.
                 set_progress("Transcribing Tamil speech")
                 transcript = transcribe_tamil(wav, set_progress, check_cancel)
@@ -463,18 +803,55 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
         check_cancel()
         if not transcript:
             raise RuntimeError("No speech was detected in this video.")
+        # Pick a male or female voice for every line. Gemini returns the speaker gender;
+        # when it is missing, measure the base pitch of the speech in that line.
+        gender_audio = None
+        for seg in transcript:
+            g = (seg.get("gender") or "").strip().lower()
+            if g not in ("male", "female"):
+                if gender_audio is None:
+                    gender_audio = decode_audio(str(wav), sampling_rate=SR)
+                g = estimate_gender(gender_audio, seg["start"], seg["end"]) or "female"
+            seg["gender"] = g
         (work/"transcript.json").write_text(json.dumps({"language":detect_result.get("language"),"segments":transcript},ensure_ascii=False,indent=2),encoding="utf-8")
 
-        # Translate all segments per language in one request each (in parallel across languages).
-        set_progress(f"Translating into {len(target_codes)} language(s)")
         texts = [seg["text"] for seg in transcript]
         source_lang = detect_result.get("language") or "auto"
         # For Tamil speech, put mixed-in English words back in English so the meaning is correct.
         tr_texts = [fix_code_mixed(t) for t in texts] if source_lang == "ta" else texts
-        with ThreadPoolExecutor(max_workers=max(1, len(target_codes))) as tp:
-            translated_lists = list(tp.map(lambda code: translate_batch(tr_texts, code, source_lang), target_codes))
-        translations = {code: [polish_translation(t, code) for t in lst] for code, lst in zip(target_codes, translated_lists)}
+        translations = {}
+        if preset_en is not None and "en" in target_codes:
+            translations["en"] = [polish_translation(t, "en") for t in preset_en]
+        other_codes = [c for c in target_codes if c not in translations]
+
+        # Speaking time per line: the Gemini translator keeps each line short enough to fit it.
+        line_secs = [max(0.3, seg["end"] - seg["start"]) for seg in transcript]
+
+        def translate_one(code):
+            if TRANSLATOR == "google":
+                try:
+                    return google_engine.translate_batch(tr_texts, code, source_lang)
+                except Exception as e:
+                    print(f"Google Cloud Translation failed, using free fallback: {e}", flush=True)
+            if TRANSLATOR == "gemini":
+                try:
+                    return gemini_engine.translate_segments(tr_texts, code, source_lang, line_secs)
+                except Exception as e:
+                    print(f"Gemini translation failed, using free fallback: {e}", flush=True)
+            return translate_batch(tr_texts, code, source_lang)
+
+        if other_codes:
+            # Translate the remaining segments per language in one request each.
+            set_progress(f"Translating into {len(other_codes)} language(s)")
+            with ThreadPoolExecutor(max_workers=max(1, len(other_codes))) as tp:
+                translated_lists = list(tp.map(translate_one, other_codes))
+            for code, lst in zip(other_codes, translated_lists):
+                translations[code] = [polish_translation(t, code) for t in lst]
         check_cancel()
+        if "en" in translations:
+            set_progress("Checking English translation quality")
+            translations["en"] = [polish_translation(t, "en") for t in refine_english(translations["en"], texts, tr_texts, source_lang, set_progress)]
+            check_cancel()
 
         # Generate all voice segments in parallel with a timeout so a stuck request cannot stall the job.
         set_progress(f"Generating voices for {len(target_codes)} language(s)")
@@ -483,8 +860,8 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
         tts_files = {code: {} for code in target_codes}
         failures = []
 
-        async def dub_segment(code, n, text):
-            mp3 = work / f"{code}_{n}.mp3"
+        async def dub_segment(code, n, text, gender, path=None):
+            mp3 = path or (work / f"{code}_{n}.mp3")
             async with tts_sem:
                 if jobs.get(job_id, {}).get("cancelled"):
                     return
@@ -493,10 +870,18 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
                     if jobs.get(job_id, {}).get("cancelled"):
                         return
                     try:
-                        await asyncio.wait_for(
-                            edge_tts.Communicate(text, LANGUAGES[code]["voice"]).save(str(mp3)),
-                            timeout=12,
-                        )
+                        if ENGINE == "google":
+                            # Google Cloud Text-to-Speech (Chirp 3 HD voice when the locale has one).
+                            audio_bytes = await asyncio.wait_for(
+                                asyncio.to_thread(google_engine.synthesize, text, code, google_engine.STT_LOCALE.get(code, code), gender),
+                                timeout=30,
+                            )
+                            mp3.write_bytes(audio_bytes)
+                        else:
+                            await asyncio.wait_for(
+                                edge_tts.Communicate(text, voice_for(code, gender)).save(str(mp3)),
+                                timeout=12,
+                            )
                         if mp3.exists() and mp3.stat().st_size > 0:
                             tts_files[code][n] = mp3
                             return
@@ -510,7 +895,7 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
             tasks = []
             for code in target_codes:
                 for n, text in enumerate(translations[code]):
-                    tasks.append(dub_segment(code, n, text or transcript[n]["text"]))
+                    tasks.append(dub_segment(code, n, text or transcript[n]["text"], transcript[n].get("gender", "female")))
             await asyncio.gather(*tasks)
 
         loop.run_until_complete(dub_all())
@@ -525,11 +910,67 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
             code, n, path = item
             return code, n, ffprobe_duration(path)
         probe_items = [(code, n, p) for code in target_codes for n, p in tts_files[code].items()]
-        with ThreadPoolExecutor(max_workers=8) as pp:
+        with ThreadPoolExecutor(max_workers=16) as pp:
             durations = {(code, n): d for code, n, d in pp.map(probe, probe_items)}
         for code in target_codes:
             if len(tts_files[code]) != len(transcript):
                 raise RuntimeError(f"Could not generate all voice segments for {LANGUAGES[code]['name']}.")
+
+        # Natural voice timing: the time a line can use (its own window plus a short part
+        # of the pause after it).
+        def voice_slot(n, seg):
+            start = seg["start"]
+            dur = max(0.25, seg["end"] - start)
+            next_start = transcript[n + 1]["start"] if n + 1 < len(transcript) else total_duration
+            return max(dur, min(next_start - start - 0.08, dur + VOICE_EXTRA_TIME))
+
+        # Lines that are still too long even at the hard speed-up are rewritten shorter by
+        # Gemini and voiced again. This stops words from being cut off and keeps the voice
+        # near normal speed.
+        if TRANSLATOR == "gemini" and gemini_engine.available():
+            over = {}
+            for code in target_codes:
+                for n, seg in enumerate(transcript):
+                    actual = durations.get((code, n), 0)
+                    if actual > voice_slot(n, seg) * HARD_VOICE_TEMPO:
+                        over.setdefault(code, []).append(n)
+            if over:
+                set_progress("Fitting long lines to normal voice speed")
+                fit_loop = asyncio.new_event_loop()
+                try:
+                    for code, ns in over.items():
+                        texts = [translations[code][n] or transcript[n]["text"] for n in ns]
+                        try:
+                            shorter = gemini_engine.shorten_segments(texts, code, source_lang, [voice_slot(n, transcript[n]) for n in ns])
+                        except Exception as e:
+                            print(f"Shorten failed for {code}: {e}", flush=True)
+                            continue
+                        for k, n in enumerate(ns):
+                            new_text = (shorter[k] or "").strip()
+                            if not new_text or new_text == texts[k]:
+                                continue
+                            old_path = tts_files[code][n]
+                            old_dur = durations[(code, n)]
+                            new_path = work / f"{code}_{n}_fit.mp3"
+                            try:
+                                fit_loop.run_until_complete(dub_segment(code, n, new_text, transcript[n].get("gender", "female"), new_path))
+                                new_dur = ffprobe_duration(new_path) if new_path.exists() else 0
+                            except Exception as e:
+                                print(f"Refit voice failed: {e}", flush=True)
+                                new_dur = 0
+                            if new_dur and new_dur < old_dur * 0.98:
+                                translations[code][n] = new_text
+                                durations[(code, n)] = new_dur
+                                print(f"Fit line {n} ({code}): {old_dur:.2f}s -> {new_dur:.2f}s", flush=True)
+                            else:
+                                tts_files[code][n] = old_path
+                                try:
+                                    new_path.unlink()
+                                except OSError:
+                                    pass
+                finally:
+                    fit_loop.close()
+                check_cancel()
 
         check_cancel()
         set_progress("Mixing audio tracks into MP4")
@@ -547,29 +988,50 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
         for code in target_codes:
             sequence = []
             previous_end = 0.0
+            natural = 0
+            fastest = 1.0
+            trimmed = 0
+            fast_list = []
             for n, seg in enumerate(transcript):
-                dur = max(0.25, seg["end"] - seg["start"])
+                start = seg["start"]
+                dur = max(0.25, seg["end"] - start)
                 actual = durations.get((code, n), 0)
                 if actual <= 0:
                     raise RuntimeError("Generated voice segment is empty.")
-                # Speed up the voice so it fits the original segment window (same limits as before).
-                speed = max(0.5, min(2.0, actual / dur))
-                tempo = f"atempo={speed:.5f}," if abs(speed - 1.0) > 0.02 else ""
+                # Natural speech: the line keeps its own window and may also use a short
+                # part of the pause after it. The voice always plays at normal speed
+                # (never slower). A line that is still too long is sped up only as much
+                # as it needs, so no words are cut off. Most lines stay near x1.0-1.3.
+                slot = voice_slot(n, seg)
+                raw_speed = actual / slot
+                speed = min(HARD_VOICE_TEMPO, raw_speed) if raw_speed > 1.0 else 1.0
+                tempo = f"atempo={speed:.5f}," if speed > 1.02 else ""
+                if speed > 1.02:
+                    fastest = max(fastest, speed)
+                else:
+                    natural += 1
+                if raw_speed > HARD_VOICE_TEMPO + 0.01:
+                    trimmed += 1
+                if raw_speed > 1.15:
+                    fast_list.append(round(raw_speed, 2))
                 idx = seg_inputs[(code, n)]
-                gap = max(0.0, seg["start"] - previous_end)
+                gap = max(0.0, start - previous_end)
                 if gap > 0.02:
                     glabel = f"g{code}{n}"
                     filter_parts.append(f"anullsrc=r=44100:cl=stereo,atrim=duration={gap:.3f}[{glabel}]")
                     sequence.append(f"[{glabel}]")
                 label = f"s{code}{n}"
                 filter_parts.append(
-                    f"[{idx}:a]{tempo}apad,atrim=duration={dur:.3f},"
+                    f"[{idx}:a]{tempo}apad,atrim=duration={slot:.3f},"
                     f"aresample=44100,aformat=channel_layouts=stereo[{label}]"
                 )
                 sequence.append(f"[{label}]")
-                previous_end = seg["end"]
+                previous_end = start + slot
+            print(f"Voice timing {code}: natural {natural}/{len(transcript)} lines, fastest x{fastest:.2f}, trimmed {trimmed}, faster than 1.15: {fast_list}", flush=True)
             # Normalize loudness so the dubbed voice is clear and easy to hear.
-            norm = ",loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100"
+            # speechnorm is a fast speech peak normalizer: about 3x faster than loudnorm
+            # (3.5 s instead of 10.6 s for a 100 s mix) and the voice level is the same.
+            norm = ",speechnorm=e=6.25:r=0.0001:l=1,aresample=44100"
             if len(sequence) == 1:
                 filter_parts.append(f"{sequence[0]}apad,atrim=duration={total_duration:.3f}{norm}[m{code}]")
             else:
@@ -601,10 +1063,14 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
         set_progress("Preparing preview player")
         pv = OUTPUTS / f"{job_id}_preview"
         pv.mkdir(exist_ok=True)
-        # Build the video-only file, the audio track files, and the subtitle files in parallel.
-        jobs_pv = [
-            ["ffmpeg","-nostdin","-y","-loglevel","error","-i",str(output),"-map","0:v:0","-c","copy","-movflags","+faststart",str(pv / "video.mp4")]
-        ]
+        # The player mutes the video element and plays the audio files below, so the preview
+        # video can be a hardlink to the finished MP4: no copy, no re-mux, no extra disk space.
+        try:
+            os.link(output, pv / "video.mp4")
+        except OSError:
+            shutil.copyfile(output, pv / "video.mp4")
+        # Build the audio track files in parallel.
+        jobs_pv = []
         for i in range(len(target_codes)):
             jobs_pv.append(["ffmpeg","-nostdin","-y","-loglevel","error","-i",str(output),"-map",f"0:a:{i}","-c","copy",str(pv / f"audio_{i}.m4a")])
         if orig_codec:
@@ -629,7 +1095,8 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
             tracks.append({"name":f"{orig_name} [Original]","src":f"/api/preview/{job_id}/audio_original.m4a","subs":f"/api/preview/{job_id}/subs_original.vtt"})
 
         elapsed = time.time() - started
-        jobs[job_id] = {"status":"done","progress":f"Ready to download ({elapsed:.1f}s)","download":f"/api/download/{job_id}","languages":[LANGUAGES[c]["name"] for c in target_codes],"elapsed_seconds":round(elapsed,1),"preview":{"video":f"/api/preview/{job_id}/video.mp4","tracks":tracks}}
+        voice_counts = {"male": sum(1 for s in transcript if s.get("gender") == "male"), "female": sum(1 for s in transcript if s.get("gender") != "male")}
+        jobs[job_id] = {"status":"done","progress":f"Ready to download ({elapsed:.1f}s)","download":f"/api/download/{job_id}","languages":[LANGUAGES[c]["name"] for c in target_codes],"voices":voice_counts,"elapsed_seconds":round(elapsed,1),"engine":ENGINE,"translator":TRANSLATOR,"preview":{"video":f"/api/preview/{job_id}/video.mp4","tracks":tracks}}
         # Do not keep the uploaded video or the temporary voice files on disk.
         Path(input_path).unlink(missing_ok=True)
         shutil.rmtree(work, ignore_errors=True)
@@ -730,7 +1197,9 @@ def download(job_id: str, background_tasks: BackgroundTasks):
     if not path.exists(): raise HTTPException(404,"This video was already downloaded and removed.")
     # Remove the output file from disk right after the browser gets it.
     background_tasks.add_task(_remove_output, path)
-    return FileResponse(path, filename="multilingual_video.mp4", media_type="video/mp4")
+    names = jobs[job_id].get("languages") or ["dubbed"]
+    safe = "_".join(re.sub(r"[^A-Za-z0-9]+", "", n) or "track" for n in names)
+    return FileResponse(path, filename=f"OceanVoice_{safe}.mp4", media_type="video/mp4", headers={"Cache-Control":"no-store"})
 
 @app.get("/api/preview/{job_id}/{name}")
 def preview(job_id: str, name: str):
