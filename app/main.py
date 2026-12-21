@@ -197,8 +197,9 @@ def get_tamil_models():
 
 def detect_spoken_language(wav):
     # Find out which language is spoken before choosing the speech model.
+    # The first 40 seconds are enough and keep the check fast on long videos.
     audio = decode_audio(str(wav), sampling_rate=SR)
-    lang, prob, _ = get_model().detect_language(audio=audio, vad_filter=True, language_detection_segments=3)
+    lang, prob, _ = get_model().detect_language(audio=audio[: SR * 40], vad_filter=True, language_detection_segments=3)
     return lang or "en"
 
 def group_words(words):
@@ -359,8 +360,8 @@ def estimate_pitch(audio, start, end):
     if e - s < int(SR * 0.3):
         return 0.0
     x = np.asarray(audio[s:e], dtype=np.float32)
-    if len(x) > SR * 6:  # the speaker gender does not change inside one line
-        x = x[: int(SR * 6)]
+    if len(x) > SR * 4:  # the speaker gender does not change inside one line
+        x = x[: int(SR * 4)]
     dsr = 4000
     spec = np.fft.rfft(x)
     spec[np.fft.rfftfreq(len(x), 1.0 / SR) > 500.0] = 0
@@ -404,20 +405,35 @@ def estimate_pitch(audio, start, end):
     return float(np.median(f0))
 
 
-def assign_genders(audio, segments, male_below=165.0, male_hold=145.0, female_hold=185.0):
-    # Give every line a stable male or female voice.
-    # 1. Measure the base pitch of each line. Below about 165 Hz is male speech.
-    # 2. When the lines clearly fall in two pitch groups (two speakers), each line follows
-    #    its own pitch. A line must pass a wider limit (145 / 185 Hz) to change the voice
-    #    from the line before, so one unclear line cannot flip the voice for one line.
-    # 3. When almost all lines have the same pitch (one speaker), every line uses the same
-    #    voice. A speech-to-text gender label is used only when the pitch is near the middle.
-    pitches = [estimate_pitch(audio, seg["start"], seg["end"]) for seg in segments]
+def assign_genders(audio, segments, male_below=165.0, hold=1.10):
+    # Give every line the voice of its speaker: male pitch gets the male voice, female
+    # pitch gets the female voice.
+    # 1. Measure the base pitch of every line. Below about 165 Hz is male speech.
+    # 2. When all pitches form one tight group (one speaker), every line uses that voice,
+    #    so one unclear or noisy line cannot flip the voice.
+    # 3. When low (male) and high (female) pitch groups both exist, every line follows
+    #    its own pitch. The middle point between the two groups is the limit. A line
+    #    within 10% of that limit keeps the voice of the line before (or the
+    #    speech-to-text gender label), so one unclear line cannot flip the voice.
+    if len(segments) > 2:
+        with ThreadPoolExecutor(max_workers=min(8, len(segments))) as tp:
+            pitches = list(tp.map(lambda seg: estimate_pitch(audio, seg["start"], seg["end"]), segments))
+    else:
+        pitches = [estimate_pitch(audio, seg["start"], seg["end"]) for seg in segments]
     known = [p for p in pitches if p > 0]
-    low = sum(1 for p in known if p < male_below)
-    high = len(known) - low
-    one_speaker = bool(known) and min(low, high) <= max(1, len(known) // 5)
-    single = ("male" if low >= high else "female") if one_speaker else ""
+    single = ""
+    if len(known) >= 3:
+        mid = float(np.median(known))
+        far = [p for p in known if not (0.72 * mid <= p <= 1.38 * mid)]
+        # A far pitch inside the normal human voice range is a second speaker.
+        if not far or all(p < 60 or p > 280 for p in far):
+            single = "male" if mid < male_below else "female"
+    low_c = [p for p in known if p < male_below]
+    high_c = [p for p in known if p >= male_below]
+    if single or not (low_c and high_c):
+        boundary = male_below
+    else:
+        boundary = math.sqrt(float(np.median(low_c)) * float(np.median(high_c)))
     prev = ""
     for seg, p in zip(segments, pitches):
         g_label = (seg.get("gender") or "").strip().lower()
@@ -426,14 +442,14 @@ def assign_genders(audio, segments, male_below=165.0, male_hold=145.0, female_ho
         if single:
             g = single
         elif p > 0:
-            if prev == "male":
-                g = "female" if p >= female_hold else "male"
-            elif prev == "female":
-                g = "male" if p <= male_hold else "female"
-            elif male_hold <= p <= female_hold and g_label:
+            if prev == "male" and p < boundary * hold:
+                g = "male"
+            elif prev == "female" and p > boundary / hold:
+                g = "female"
+            elif boundary / hold <= p <= boundary * hold and g_label:
                 g = g_label
             else:
-                g = "male" if p < male_below else "female"
+                g = "male" if p < boundary else "female"
         else:
             # Too short or unclear to measure: keep the voice of the line before.
             g = prev or g_label or "female"
@@ -925,6 +941,8 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
         tts_files = {code: {} for code in target_codes}
         failures = []
         azure_fallbacks = []
+        durations = {}  # line length (seconds) per (language, line), read as soon as the voice is ready
+        durations_lock = threading.Lock()
 
         async def dub_segment(code, n, text, gender, path=None):
             mp3 = path or (work / f"{code}_{n}.mp3")
@@ -967,6 +985,13 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
                             )
                         if mp3.exists() and mp3.stat().st_size > 0:
                             tts_files[code][n] = mp3
+                            # Read the line length now, while other voice lines are still downloading.
+                            try:
+                                dur = await asyncio.to_thread(ffprobe_duration, str(mp3))
+                                with durations_lock:
+                                    durations[(code, n)] = dur
+                            except Exception:
+                                pass
                             return
                         last = RuntimeError("Empty audio from TTS")
                     except Exception as e:
@@ -994,9 +1019,12 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
         def probe(item):
             code, n, path = item
             return code, n, ffprobe_duration(path)
-        probe_items = [(code, n, p) for code in target_codes for n, p in tts_files[code].items()]
-        with ThreadPoolExecutor(max_workers=16) as pp:
-            durations = {(code, n): d for code, n, d in pp.map(probe, probe_items)}
+        # Most lines were measured during voice generation. Measure only the rest.
+        probe_items = [(code, n, p) for code in target_codes for n, p in tts_files[code].items() if (code, n) not in durations]
+        if probe_items:
+            with ThreadPoolExecutor(max_workers=32) as pp:
+                for code, n, d in pp.map(probe, probe_items):
+                    durations[(code, n)] = d
         for code in target_codes:
             if len(tts_files[code]) != len(transcript):
                 raise RuntimeError(f"Could not generate all voice segments for {LANGUAGES[code]['name']}.")
@@ -1023,6 +1051,7 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
                 set_progress("Fitting long lines to normal voice speed")
                 fit_loop = asyncio.new_event_loop()
                 try:
+                    refits = []
                     for code, ns in over.items():
                         texts = [translations[code][n] or transcript[n]["text"] for n in ns]
                         try:
@@ -1034,25 +1063,32 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
                             new_text = (shorter[k] or "").strip()
                             if not new_text or new_text == texts[k]:
                                 continue
-                            old_path = tts_files[code][n]
-                            old_dur = durations[(code, n)]
-                            new_path = work / f"{code}_{n}_fit.mp3"
+                            refits.append((code, n, new_text, tts_files[code][n], durations[(code, n)], work / f"{code}_{n}_fit.mp3"))
+                    # Voice all short lines at the same time instead of one by one.
+                    if refits:
+                        async def refit_all():
+                            await asyncio.gather(*[
+                                dub_segment(code, n, new_text, transcript[n].get("gender", "female"), new_path)
+                                for code, n, new_text, old_path, old_dur, new_path in refits
+                            ])
+                        fit_loop.run_until_complete(refit_all())
+                    for code, n, new_text, old_path, old_dur, new_path in refits:
+                        try:
+                            new_dur = ffprobe_duration(new_path) if new_path.exists() else 0
+                        except Exception as e:
+                            print(f"Refit voice failed: {e}", flush=True)
+                            new_dur = 0
+                        if new_dur and new_dur < old_dur * 0.98:
+                            translations[code][n] = new_text
+                            durations[(code, n)] = new_dur
+                            print(f"Fit line {n} ({code}): {old_dur:.2f}s -> {new_dur:.2f}s", flush=True)
+                        else:
+                            tts_files[code][n] = old_path
+                            durations[(code, n)] = old_dur
                             try:
-                                fit_loop.run_until_complete(dub_segment(code, n, new_text, transcript[n].get("gender", "female"), new_path))
-                                new_dur = ffprobe_duration(new_path) if new_path.exists() else 0
-                            except Exception as e:
-                                print(f"Refit voice failed: {e}", flush=True)
-                                new_dur = 0
-                            if new_dur and new_dur < old_dur * 0.98:
-                                translations[code][n] = new_text
-                                durations[(code, n)] = new_dur
-                                print(f"Fit line {n} ({code}): {old_dur:.2f}s -> {new_dur:.2f}s", flush=True)
-                            else:
-                                tts_files[code][n] = old_path
-                                try:
-                                    new_path.unlink()
-                                except OSError:
-                                    pass
+                                new_path.unlink()
+                            except OSError:
+                                pass
                 finally:
                     fit_loop.close()
                 check_cancel()
