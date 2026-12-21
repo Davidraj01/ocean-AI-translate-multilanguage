@@ -350,36 +350,95 @@ def transcribe_google(wav, source_code, set_progress=None, check_cancel=None):
         raise RuntimeError("Google Cloud Speech-to-Text returned no speech.")
     return group_words(words)
 
-def estimate_gender(audio, start, end):
-    # Free voice check: male speech has a lower base pitch than female speech.
-    # It uses only numpy, so it needs no extra download and takes a few milliseconds.
+def estimate_pitch(audio, start, end):
+    # Measure the median base pitch (Hz) of the speech in one line. It uses only numpy:
+    # keep the range below 500 Hz where the base pitch lives, reduce to 4 kHz, then run
+    # the YIN pitch test on short frames. This gives no false high pitch from music or
+    # noise. Returns 0.0 when the line has no clear voiced speech.
     s = max(0, int(start * SR)); e = min(len(audio), int(end * SR))
     if e - s < int(SR * 0.3):
-        return ""
+        return 0.0
     x = np.asarray(audio[s:e], dtype=np.float32)
-    win, hop = int(SR * 0.064), int(SR * 0.032)
-    min_lag, max_lag = int(SR / 350), int(SR / 70)
+    if len(x) > SR * 6:  # the speaker gender does not change inside one line
+        x = x[: int(SR * 6)]
+    dsr = 4000
+    spec = np.fft.rfft(x)
+    spec[np.fft.rfftfreq(len(x), 1.0 / SR) > 500.0] = 0
+    x = np.fft.irfft(spec, len(x))[:: SR // dsr].astype(np.float32)
+    win, hop = 256, 128
+    tmin, tmax = int(dsr / 350), int(dsr / 70)
+    frames, rms_max = [], 0.0
+    for i in range(0, max(0, len(x) - win - tmax), hop):
+        fr = x[i:i + win + tmax]
+        r = float(np.sqrt(np.mean(fr[:win] ** 2)))
+        frames.append((fr, r))
+        rms_max = max(rms_max, r)
+    if rms_max <= 0:
+        return 0.0
     f0 = []
-    for i in range(0, max(0, len(x) - win), hop):
-        fr = x[i:i + win]
-        fr = fr - fr.mean()
-        if float(np.sqrt(np.mean(fr * fr))) < 0.01:
+    for fr, r in frames:
+        if r < 0.15 * rms_max:  # skip pauses
             continue
-        ac = np.correlate(fr, fr, "full")[win - 1:]
-        if ac[0] <= 0:
+        d = np.zeros(tmax + 1)
+        for tau in range(1, tmax + 1):
+            diff = fr[tau:tau + win] - fr[:win]
+            d[tau] = float(np.dot(diff, diff))
+        cm = np.ones(tmax + 1)
+        cm[1:] = d[1:] * np.arange(1, tmax + 1) / np.maximum(np.cumsum(d[1:]), 1e-12)
+        tau = 0
+        for t in range(tmin, tmax):
+            if cm[t] < 0.25 and cm[t] <= cm[t - 1] and cm[t] <= cm[t + 1]:
+                tau = t
+                break
+        if tau == 0:
+            k = int(np.argmin(cm[tmin:tmax])) + tmin
+            if cm[k] < 0.5:
+                tau = k
+        if tau == 0:
             continue
-        ac = ac / ac[0]
-        seg = ac[min_lag:max_lag]
-        if len(seg) == 0:
-            continue
-        k = int(np.argmax(seg)) + min_lag
-        if ac[k] > 0.45:
-            f0.append(SR / k)
+        f0.append(dsr / tau)
         if len(f0) >= 120:
             break
     if len(f0) < 3:
-        return ""
-    return "male" if float(np.median(f0)) < 165.0 else "female"
+        return 0.0
+    return float(np.median(f0))
+
+
+def assign_genders(audio, segments, male_below=165.0, male_hold=145.0, female_hold=185.0):
+    # Give every line a stable male or female voice.
+    # 1. Measure the base pitch of each line. Below about 165 Hz is male speech.
+    # 2. When the lines clearly fall in two pitch groups (two speakers), each line follows
+    #    its own pitch. A line must pass a wider limit (145 / 185 Hz) to change the voice
+    #    from the line before, so one unclear line cannot flip the voice for one line.
+    # 3. When almost all lines have the same pitch (one speaker), every line uses the same
+    #    voice. A speech-to-text gender label is used only when the pitch is near the middle.
+    pitches = [estimate_pitch(audio, seg["start"], seg["end"]) for seg in segments]
+    known = [p for p in pitches if p > 0]
+    low = sum(1 for p in known if p < male_below)
+    high = len(known) - low
+    one_speaker = bool(known) and min(low, high) <= max(1, len(known) // 5)
+    single = ("male" if low >= high else "female") if one_speaker else ""
+    prev = ""
+    for seg, p in zip(segments, pitches):
+        g_label = (seg.get("gender") or "").strip().lower()
+        if g_label not in ("male", "female"):
+            g_label = ""
+        if single:
+            g = single
+        elif p > 0:
+            if prev == "male":
+                g = "female" if p >= female_hold else "male"
+            elif prev == "female":
+                g = "male" if p <= male_hold else "female"
+            elif male_hold <= p <= female_hold and g_label:
+                g = g_label
+            else:
+                g = "male" if p < male_below else "female"
+        else:
+            # Too short or unclear to measure: keep the voice of the line before.
+            g = prev or g_label or "female"
+        seg["gender"] = g
+        prev = g
 
 
 def transcribe_gemini(wav, source_code, set_progress=None, check_cancel=None, with_english=False):
@@ -814,16 +873,11 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
         check_cancel()
         if not transcript:
             raise RuntimeError("No speech was detected in this video.")
-        # Pick a male or female voice for every line. Gemini returns the speaker gender;
-        # when it is missing, measure the base pitch of the speech in that line.
-        gender_audio = None
-        for seg in transcript:
-            g = (seg.get("gender") or "").strip().lower()
-            if g not in ("male", "female"):
-                if gender_audio is None:
-                    gender_audio = decode_audio(str(wav), sampling_rate=SR)
-                g = estimate_gender(gender_audio, seg["start"], seg["end"]) or "female"
-            seg["gender"] = g
+        # Pick a male or female voice for every line from the measured base pitch. This keeps
+        # one voice for the whole line and stops a wrong speech-to-text label from switching
+        # the voice to the other gender in the middle of the video.
+        gender_audio = decode_audio(str(wav), sampling_rate=SR)
+        assign_genders(gender_audio, transcript)
         (work/"transcript.json").write_text(json.dumps({"language":detect_result.get("language"),"segments":transcript},ensure_ascii=False,indent=2),encoding="utf-8")
 
         texts = [seg["text"] for seg in transcript]
