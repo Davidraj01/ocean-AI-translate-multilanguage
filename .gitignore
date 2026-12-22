@@ -5,5 +5,6 @@ uploads/*
 outputs/*
 models/
 .env
+voices/
 !uploads/.gitkeep
 !outputs/.gitkeep

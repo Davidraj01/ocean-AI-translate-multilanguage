@@ -20,6 +20,8 @@ header{height:76px;background:var(--white);border-bottom:1px solid var(--line);p
 .drop span{font-size:12px;color:var(--muted)}.drop b{font-size:14px}.filename{font-size:12px;color:var(--teal);font-weight:700;margin-top:4px}
 .srcrow{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 12px;font-size:12px;color:var(--muted)}
 .srcrow select{border:1px solid var(--line);border-radius:9px;padding:8px 10px;font:600 13px 'DM Sans',sans-serif;color:var(--ink);background:#fff;cursor:pointer}
+.srcrow input[type=file]{font:12px 'DM Sans',sans-serif;color:var(--muted);max-width:60%}
+.ceo-check{display:flex;align-items:center;gap:8px;color:var(--ink);font-weight:600;cursor:pointer}.ceo-check input{accent-color:var(--teal);width:15px;height:15px}.ceomsg{font-size:11px;color:var(--muted);margin:-6px 0 14px;line-height:1.5}
 .languages{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:0 0 22px}
 .lang{border:1px solid var(--line);padding:12px;border-radius:11px;display:flex;gap:9px;align-items:center;font-size:13px;font-weight:600;cursor:pointer;transition:border-color .15s,background .15s}
 .lang:has(input:checked){border-color:var(--teal2);background:#f2fbf8}.lang input{accent-color:var(--teal);width:15px;height:15px;flex:none}

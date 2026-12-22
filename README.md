@@ -86,7 +86,7 @@ The default model `gemini-3.5-flash-lite` with low thinking translates 5 lines i
 `.env` is read when the app starts. A variable already set in the shell wins over `.env`. `.env` is in `.gitignore`, so it is not committed. Never paste keys in chat, issues or screenshots.
 What changes with the Gemini translator:
 - All subtitle segments go to Gemini in batches with the full transcript as context. Long videos send the lines around each batch, so the nearest context is always kept. Output is JSON, so segment order and timing stay the same.
-- Accuracy review: after translation, a second Gemini pass reads each original line next to its translation and fixes wrong meaning, dropped negation, names, numbers, idioms and inconsistent terms. Good lines stay the same. A failed review keeps the first result. This adds one more cloud call per batch (about 5-15 s for a 5-minute video).
+- Accuracy review: a second Gemini pass reads each original line next to its translation and fixes wrong meaning, dropped negation, names, numbers, idioms and inconsistent terms. Good lines stay the same. A failed review keeps the first result. The review runs at the same time as voice generation, so it adds almost no wait: only the lines it changed get a new voice. Review batches are small (at most 25 lines and about 4000 characters) and run in parallel (`GEMINI_REVIEW_WORKERS=8`).
 - Accuracy rules in the prompts: keep facts, numbers and negation exact; translate idioms by meaning; use one term for a repeated word; do not leave source-script words in the line.
 - No machine translation is 100% exact. For the highest accuracy, add context in the spoken-language selector (pick Tamil instead of Auto) and read the subtitles once after the job.
 - If Gemini fails (quota, network, bad key), the app logs the reason and uses the free Google Translate fallback. The job does not stop.
@@ -108,6 +108,20 @@ Settings: `GEMINI_ASR=off` uses the local speech model only; `GEMINI_ASR_CHUNK=4
 
 ### Male and female voices
 Each speech segment gets a voice that matches the speaker. First, the Gemini speech-to-text model listens to the audio and gives a male or female label for each line; the app uses that label as is. This also works for a man with a high voice, where pitch alone looks female. When the local speech model runs (no Gemini), the app measures the base pitch of each line with a small numpy check (YIN test below 500 Hz): below about 165 Hz is male speech, above is female. When a male and a female speaker both talk, every line gets the voice that matches its own speaker. The limit is the middle point between the male and female pitch groups. A line within 10% of that limit keeps the voice of the line before, and a line with no clear pitch keeps the voice of the line before. When all lines have the same pitch range (one speaker), every line uses the same voice, so one unclear line cannot flip the voice. Male speech uses the male voice of the target language (for example `ta-IN-ValluvarNeural`, `en-US-AndrewNeural`), female speech uses the female voice (`ta-IN-PallaviNeural`, `en-US-JennyNeural`). The Google Cloud engine picks the voice by its `ssmlGender` field.
+
+### Cloned CEO voice (optional, Fish Audio)
+When a voice sample is uploaded, the page uses the cloned voice (for example a CEO voice) as the male voice: every male line is spoken by the clone, and female lines keep the female voice. There is no box to tick; it works automatically. It uses Fish Audio instant voice cloning with the free developer model `s3-pro-free`. Check the Fish Audio terms of use for your company before business use.
+1. Create a Fish Audio account and an API key at https://fish.audio/app/api-keys. Paste it in `.env`:
+```text
+FISH_API_KEY=your-fish-audio-key
+```
+2. Restart the server. In step 02 of the page, choose the voice sample (MP3, WAV, M4A, OGG, FLAC or WebM, 10 to 60 seconds of clear speech, one speaker, no music). The app clones the voice one time and keeps the voice id in `voices/ceo_voice.json`. The `voices/` folder is not committed to git.
+3. Choose the target language and upload the video. Every male line is spoken by the cloned voice. If you upload a new sample, the app makes a new clone and deletes the old one.
+- The sample is stored on disk in `voices/` (like `.env`, it stays local). Remove the folder to reset.
+- Clone routes: the app first makes a saved voice model (`POST /model`, needs the `models:write` scope on the API key) and keeps its id in `voices/ceo_voice.json`. If the key has no `models:write` scope, the app makes an inline clone instead: it keeps a 10 to 25 second clip and its transcript in `voices/ceo_ref.wav` and `voices/ceo_ref.json` and sends them with each line. Inline clone needs only `tts:write` and `GEMINI_API_KEY`.
+- Model: `FISH_MODEL=s3-pro-free` (default, free under fair-use limits). Fish Audio says it speaks 68 languages, including Tamil, English, Hindi, Malayalam, Telugu, Kannada, Sinhala, Arabic and French. Set `FISH_MODEL=s3-pro` (paid) or another Fish Audio model if you have API credit.
+- `FISH_VOICE_ID` uses a voice that is already cloned on the Fish Audio site (the sample upload is skipped). `CLONE_TTS_CONCURRENCY` (default 4) sets parallel requests to the cloned voice.
+- The cloned CEO voice replaces the male voice only. Female lines still use the female voice. Remove the `voices/` folder to stop using the clone and go back to the normal male voice.
 
 ### Free official voices: Azure Speech (optional, free tier)
 Edge TTS is free but unofficial. For an official Microsoft license at no cost, add an Azure Speech resource on the Free F0 tier. It gives 0.5 million neural characters a month (about 80,000 English words) and uses the same Microsoft neural voices the app already picks (for example `en-US-JennyNeural`, `en-US-AndrewNeural`, `ta-IN-PallaviNeural`).

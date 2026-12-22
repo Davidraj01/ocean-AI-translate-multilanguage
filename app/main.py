@@ -21,9 +21,9 @@ try:
 except ImportError:
     from app.kili_asr import OnnxASR as KiliASR
 try:
-    from . import google_engine, gemini_engine, azure_tts
+    from . import google_engine, gemini_engine, azure_tts, clone_tts
 except ImportError:
-    from app import google_engine, gemini_engine, azure_tts
+    from app import google_engine, gemini_engine, azure_tts, clone_tts
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -441,6 +441,49 @@ def assign_genders(audio, segments, male_below=165.0, hold=1.10):
         prev = g
 
 
+def gemini_line_genders(audio, segments, set_progress=None, check_cancel=None):
+    # The local speech model writes no speaker label. Ask Gemini to listen to the audio and
+    # say male or female for each line. It judges the voice, so a man with a high voice keeps
+    # the male voice (pitch alone would give him the female voice).
+    chunks = []
+    for i, seg in enumerate(segments):
+        if chunks and seg["end"] - chunks[-1][0] <= GEMINI_ASR_CHUNK and len(chunks[-1][1]) < 30:
+            chunks[-1][1].append(i)
+        else:
+            chunks.append([seg["start"], [i]])
+    if not chunks:
+        return 0
+
+    def run_chunk(s0, ids):
+        if check_cancel:
+            check_cancel()
+        s_end = max(segments[i]["end"] for i in ids)
+        pcm = audio[int(s0 * SR):int(s_end * SR)].astype(np.float32)
+        lines = [(n, segments[i]["text"], segments[i]["start"] - s0, segments[i]["end"] - s0)
+                 for n, i in enumerate(ids)]
+        return ids, gemini_engine.label_genders(pcm, lines)
+
+    if set_progress:
+        set_progress(f"Checking speaker voice for each line - part 1/{len(chunks)}")
+    results = []
+    with ThreadPoolExecutor(max_workers=min(GEMINI_ASR_WORKERS, len(chunks))) as tp:
+        futs = [tp.submit(run_chunk, s0, ids) for s0, ids in chunks]
+        done = 0
+        for fut in as_completed(futs):
+            results.append(fut.result())
+            done += 1
+            if set_progress:
+                set_progress(f"Checking speaker voice for each line - part {done}/{len(chunks)}")
+    filled = 0
+    for ids, got in results:
+        for n, i in enumerate(ids):
+            g = got.get(n)
+            if g in ("male", "female"):
+                segments[i]["gender"] = g
+                filled += 1
+    return filled
+
+
 def transcribe_gemini(wav, source_code, set_progress=None, check_cancel=None, with_english=False):
     # Cut speech at pauses into chunks (at most GEMINI_ASR_CHUNK seconds), send the chunks to
     # Gemini in parallel, then join the timed segments with the chunk offsets.
@@ -786,7 +829,7 @@ def make_vtt(segments):
 class JobCancelled(Exception):
     pass
 
-def process_video(job_id, input_path, target_codes, source_lang="auto"):
+def process_video(job_id, input_path, target_codes, source_lang="auto", ceo_voice=False):
     started = time.time()
     work = OUTPUTS / job_id
     work.mkdir(exist_ok=True)
@@ -806,6 +849,21 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
         for code in target_codes:
             if not LANGUAGES[code]["voice"]:
                 raise RuntimeError(f"No configured natural TTS voice for {LANGUAGES[code]['name']} yet. Remove it from selection or configure a compatible voice.")
+
+        # Cloned CEO voice: when it is ready (a sample was uploaded), every male line of a
+        # supported target language is spoken by the cloned voice instead of the male voice.
+        # Female lines keep the female voice. No box on the page: this is automatic.
+        ceo_codes = []
+        if ceo_voice:
+            if not clone_tts.available():
+                raise RuntimeError("CEO voice is on, but FISH_API_KEY is not set in .env.")
+            clone_tts.ensure_clone()
+            ceo_codes = clone_tts.supported_codes(target_codes)
+            skipped = [LANGUAGES[c]["name"] for c in target_codes if c not in ceo_codes]
+            if skipped:
+                print(f"Cloned CEO voice: model {clone_tts.model()} does not support {', '.join(skipped)}; normal voices used there", flush=True)
+            if not ceo_codes:
+                raise RuntimeError(f"The cloned CEO voice model ({clone_tts.model()}) does not support the selected language.")
 
         set_progress("Transcribing original speech")
         transcript = []
@@ -875,10 +933,21 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
         check_cancel()
         if not transcript:
             raise RuntimeError("No speech was detected in this video.")
-        # Pick a male or female voice for every line from the measured base pitch. This keeps
-        # one voice for the whole line and stops a wrong speech-to-text label from switching
-        # the voice to the other gender in the middle of the video.
+        # Pick a male or female voice for every line. The speech model gives a voice label per
+        # line; when it has none (local model), Gemini listens and labels each line, because
+        # pitch alone gives a man with a high voice the female voice. Measured pitch fills any
+        # line that is still unlabelled.
         gender_audio = decode_audio(str(wav), sampling_rate=SR)
+        if transcript and not any((seg.get("gender") or "").strip().lower() in ("male", "female") for seg in transcript):
+            if GEMINI_ASR_ON and gemini_engine.available() and (detect_result.get("language") or "") in gemini_engine.LANG_NAMES:
+                set_progress("Checking speaker voice for each line")
+                try:
+                    got = gemini_line_genders(gender_audio, transcript, set_progress, check_cancel)
+                    print(f"Gemini voice check: {got} of {len(transcript)} line(s) labelled", flush=True)
+                except JobCancelled:
+                    raise
+                except Exception as e:
+                    print(f"Gemini voice check skipped: {e}", flush=True)
         assign_genders(gender_audio, transcript)
         (work/"transcript.json").write_text(json.dumps({"language":detect_result.get("language"),"segments":transcript},ensure_ascii=False,indent=2),encoding="utf-8")
 
@@ -921,32 +990,41 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
             check_cancel()
 
         # Second accuracy pass: Gemini compares every translated line with the source line and
-        # fixes wrong meaning, names, numbers, idioms and terms. A failed check keeps the first
-        # result, so the job never stops because of the review step.
+        # fixes wrong meaning, names, numbers, idioms and terms. It starts now and runs while
+        # the voices are generated, so the wait overlaps. A failed check keeps the first result.
+        review_jobs = {}
+        review_pool = None
         if TRANSLATOR == "gemini" and gemini_engine.available() and translations:
             review_codes = [c for c in translations if c != source_lang]
             if review_codes:
-                set_progress("Checking translation accuracy with Gemini")
-
-                def review_one(code):
+                def review_one(code, snapshot):
                     try:
-                        fixed = gemini_engine.review_segments(tr_texts, translations[code], code, source_lang, line_secs)
+                        return gemini_engine.review_segments(tr_texts, snapshot, code, source_lang, line_secs)
                     except Exception as e:
                         print(f"Gemini accuracy review skipped ({code}): {e}", flush=True)
-                        return
-                    if len(fixed) == len(translations[code]):
-                        changed = sum(1 for a, b in zip(translations[code], fixed) if a != b)
-                        translations[code] = [polish_translation(t, code) for t in fixed]
-                        print(f"Gemini accuracy review ({code}): improved {changed} of {len(fixed)} lines", flush=True)
+                        return None
 
-                with ThreadPoolExecutor(max_workers=max(1, min(len(review_codes), 4))) as tp:
-                    list(tp.map(review_one, review_codes))
-                check_cancel()
+                review_pool = ThreadPoolExecutor(max_workers=max(1, min(len(review_codes), 4)))
+                for code in review_codes:
+                    snapshot = list(translations[code])
+                    review_jobs[code] = (snapshot, review_pool.submit(review_one, code, snapshot))
 
         # Generate all voice segments in parallel with a timeout so a stuck request cannot stall the job.
         set_progress(f"Generating voices for {len(target_codes)} language(s)")
         loop = asyncio.new_event_loop()
-        tts_sem = asyncio.Semaphore(TTS_CONCURRENCY)
+        # One semaphore pair per event loop: the accuracy-review and long-line steps run in
+        # their own new event loop, and an asyncio semaphore cannot be shared between loops.
+        loop_sems = {}
+        def sems():
+            lp = asyncio.get_running_loop()
+            pair = loop_sems.get(lp)
+            if pair is None:
+                pair = (
+                    asyncio.Semaphore(TTS_CONCURRENCY),
+                    asyncio.Semaphore(max(1, int(os.getenv("CLONE_TTS_CONCURRENCY", "4")))),
+                )
+                loop_sems[lp] = pair
+            return pair
         tts_files = {code: {} for code in target_codes}
         failures = []
         azure_fallbacks = []
@@ -955,6 +1033,7 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
 
         async def dub_segment(code, n, text, gender, path=None):
             mp3 = path or (work / f"{code}_{n}.mp3")
+            tts_sem, clone_sem = sems()
             async with tts_sem:
                 if jobs.get(job_id, {}).get("cancelled"):
                     return
@@ -963,7 +1042,16 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
                     if jobs.get(job_id, {}).get("cancelled"):
                         return
                     try:
-                        if ENGINE == "google":
+                        if code in ceo_codes and gender == "male":
+                            # Cloned CEO voice (Fish Audio) as the male voice. Each line is
+                            # cached as MP3, same as the other voices, then mixed the same way.
+                            async with clone_sem:
+                                audio_bytes = await asyncio.wait_for(
+                                    asyncio.to_thread(clone_tts.synthesize, text, code),
+                                    timeout=90,
+                                )
+                            mp3.write_bytes(audio_bytes)
+                        elif ENGINE == "google":
                             # Google Cloud Text-to-Speech (Chirp 3 HD voice when the locale has one).
                             audio_bytes = await asyncio.wait_for(
                                 asyncio.to_thread(google_engine.synthesize, text, code, google_engine.STT_LOCALE.get(code, code), gender),
@@ -1017,6 +1105,35 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
 
         loop.run_until_complete(dub_all())
         loop.close()
+
+        # Apply the accuracy review results. Lines that did not change keep their voice. Lines
+        # that changed (usually none or a few) get a new voice with the corrected text.
+        if review_jobs:
+            fixes = {}
+            for code, (snapshot, fut) in review_jobs.items():
+                fixed = fut.result()
+                if not fixed or len(fixed) != len(snapshot):
+                    continue
+                new_lines = [polish_translation(t, code) for t in fixed]
+                changed = [n for n, (a, b) in enumerate(zip(snapshot, new_lines)) if a != b]
+                if changed:
+                    translations[code] = new_lines
+                    fixes[code] = changed
+                print(f"Gemini accuracy review ({code}): improved {len(changed)} of {len(new_lines)} lines ({time.time()-started:.1f}s)", flush=True)
+            review_pool.shutdown(wait=False)
+            if fixes and not jobs.get(job_id, {}).get("cancelled"):
+                set_progress("Updating voices for corrected lines")
+                fix_loop = asyncio.new_event_loop()
+                try:
+                    async def refix_all():
+                        await asyncio.gather(*[
+                            dub_segment(code, n, translations[code][n] or transcript[n]["text"], transcript[n].get("gender", "female"))
+                            for code, ns in fixes.items() for n in ns
+                        ])
+                    fix_loop.run_until_complete(refix_all())
+                finally:
+                    fix_loop.close()
+                print(f"Accuracy review: new voice for {sum(len(v) for v in fixes.values())} corrected line(s) ({time.time()-started:.1f}s)", flush=True)
         if azure_fallbacks:
             print(f"Azure voice: {len(azure_fallbacks)} line(s) used the Edge TTS fallback ({azure_fallbacks[0]})", flush=True)
         check_cancel()
@@ -1226,7 +1343,7 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
 
         elapsed = time.time() - started
         voice_counts = {"male": sum(1 for s in transcript if s.get("gender") == "male"), "female": sum(1 for s in transcript if s.get("gender") != "male")}
-        jobs[job_id] = {"status":"done","progress":f"Ready to download ({elapsed:.1f}s)","download":f"/api/download/{job_id}","languages":[LANGUAGES[c]["name"] for c in target_codes],"voices":voice_counts,"elapsed_seconds":round(elapsed,1),"engine":ENGINE,"tts":TTS_ENGINE,"translator":TRANSLATOR,"preview":{"video":f"/api/preview/{job_id}/video.mp4","tracks":tracks}}
+        jobs[job_id] = {"status":"done","progress":f"Ready to download ({elapsed:.1f}s)","download":f"/api/download/{job_id}","languages":[LANGUAGES[c]["name"] for c in target_codes],"voices":voice_counts,"ceo_voice":(", ".join(LANGUAGES[c]["name"] for c in ceo_codes) if ceo_codes else None),"elapsed_seconds":round(elapsed,1),"engine":ENGINE,"tts":("clone" if ceo_codes else TTS_ENGINE),"translator":TRANSLATOR,"preview":{"video":f"/api/preview/{job_id}/video.mp4","tracks":tracks}}
         # Do not keep the uploaded video or the temporary voice files on disk.
         Path(input_path).unlink(missing_ok=True)
         shutil.rmtree(work, ignore_errors=True)
@@ -1273,17 +1390,62 @@ async def upload(video: UploadFile = File(...)):
     jobs[job_id] = {"status":"uploaded","progress":"Video uploaded","filename":path.name}
     return {"job_id":job_id,"duration_seconds":round(duration,1)}
 
+@app.get("/api/voice")
+def voice_info():
+    # Status of the cloned CEO voice for the page.
+    return {
+        "available": clone_tts.available(),
+        "ready": clone_tts.ready(),
+        "has_sample": bool(clone_tts.sample_path()),
+        "name": clone_tts.NAME,
+        "model": clone_tts.model(),
+        "languages": [c for c in LANGUAGES if clone_tts.supports(c)],
+    }
+
+@app.post("/api/voice/sample")
+async def voice_sample(sample: UploadFile = File(...)):
+    # Upload the CEO voice sample once. The app clones the voice and keeps the voice id.
+    if not clone_tts.available():
+        raise HTTPException(400,"Set FISH_API_KEY in .env, then restart the server.")
+    ext = Path(sample.filename or "").suffix.lower()
+    if ext not in clone_tts.SAMPLE_EXTS:
+        raise HTTPException(400,"Upload an MP3, WAV, M4A, OGG, FLAC or WebM voice sample.")
+    data = await sample.read()
+    if not data:
+        raise HTTPException(400,"The voice sample file is empty.")
+    if len(data) > 25*1024*1024:
+        raise HTTPException(413,"Voice sample must be 25 MB or less.")
+    path = clone_tts.save_sample(ext, data)
+    try:
+        duration = ffprobe_duration(path)
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise HTTPException(400,"Could not read the voice sample. Use an MP3, WAV or M4A file.")
+    if duration < 5:
+        path.unlink(missing_ok=True)
+        raise HTTPException(400,"Voice sample is too short. Use 10 to 60 seconds of clear speech.")
+    if duration > 300:
+        path.unlink(missing_ok=True)
+        raise HTTPException(400,"Voice sample is too long. Use 10 to 60 seconds of clear speech.")
+    try:
+        voice_id = await asyncio.to_thread(clone_tts.ensure_clone, True)
+    except Exception as e:
+        raise HTTPException(400, f"Could not clone the voice: {e}")
+    return {"ok": True, "voice_id": voice_id, "name": clone_tts.NAME}
+
 @app.post("/api/process/{job_id}")
-async def start_process(job_id: str, languages: str = Form(...), source: str = Form("auto")):
+async def start_process(job_id: str, languages: str = Form(...), source: str = Form("auto"), ceo: str = Form("0")):
     if job_id not in jobs: raise HTTPException(404,"Upload not found.")
     if jobs[job_id]["status"] == "processing": raise HTTPException(409,"Already processing.")
     codes = [c for c in languages.split(",") if c in LANGUAGES]
     if not codes: raise HTTPException(400,"Select at least one target language.")
     source = (source or "auto").strip().lower()
     if source != "auto" and source not in LANGUAGES: raise HTTPException(400,"Unknown spoken language.")
+    # The cloned CEO voice works as the male voice as soon as a voice sample is ready.
+    use_ceo = clone_tts.available() and clone_tts.ready() and bool(clone_tts.supported_codes(codes))
     path = UPLOADS / jobs[job_id]["filename"]
     # Process in a background thread so the browser can poll status.
-    threading.Thread(target=process_video, args=(job_id,path,codes,source), daemon=True).start()
+    threading.Thread(target=process_video, args=(job_id,path,codes,source,use_ceo), daemon=True).start()
     return {"job_id":job_id,"status":"processing"}
 
 @app.post("/api/cancel/{job_id}")

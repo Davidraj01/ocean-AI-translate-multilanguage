@@ -9,3 +9,4 @@ huggingface_hub>=0.24
 deep-translator==1.11.4
 edge-tts==7.4.2
 requests>=2.31
+msgpack>=1.0

@@ -356,12 +356,14 @@ def review_segments(source_texts, translations, target, source=None, durations=N
         raise RuntimeError("GEMINI_API_KEY is not set.")
     secs = list(durations) if durations is not None and len(durations) == len(translations) else None
 
+    # Small batches (at most 25 lines and about 4000 characters) run in parallel, so a short
+    # video gets 2-3 quick review answers instead of one long one.
     batches, cur, chars = [], [], 0
     for i, (s, t) in enumerate(zip(sources, translations)):
         if not s.strip() or not t.strip():
             continue
         size = len(s) + len(t)
-        if cur and (len(cur) >= 50 or chars + size > 7000):
+        if cur and (len(cur) >= 25 or chars + size > 4000):
             batches.append(cur)
             cur, chars = [], 0
         cur.append((i, s.strip(), t.strip()))
@@ -398,7 +400,7 @@ def review_segments(source_texts, translations, target, source=None, durations=N
                 out[i] = text
 
     if len(batches) > 1:
-        workers = max(1, min(int(os.getenv("GEMINI_TRANSLATE_WORKERS", "4")), len(batches)))
+        workers = max(1, min(int(os.getenv("GEMINI_REVIEW_WORKERS", "8")), len(batches)))
         with ThreadPoolExecutor(max_workers=workers) as tp:
             for fut in [tp.submit(run_batch, b) for b in batches]:
                 fut.result()
@@ -462,7 +464,7 @@ def _transcribe_prompt(source):
         "- Keep names of people, companies and places correct.\n"
         "- Split the speech into short subtitle segments: one sentence or clause per segment, about 4 to 14 words.\n"
         "- Give start and end time in seconds from the beginning of this audio, as numbers. Segments must not overlap.\n"
-        "- For each segment add \"gender\": \"male\" or \"female\" - the voice of the person who speaks in that segment, judged from the pitch of the voice.\n"
+        "- For each segment add \"gender\": \"male\" or \"female\" - the voice of the person who speaks in that segment, judged from the sound of the voice (a man can have a high voice).\n"
         "- Do not translate. Do not add comments. If there is no speech, return an empty list.\n"
         'Output JSON only: {"segments":[{"start":0.0,"end":2.5,"text":"...","gender":"female"}]}'
     )
@@ -486,6 +488,22 @@ def _audio_part(pcm):
     return {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(buf.getvalue()).decode("ascii")}}
 
 
+GENDER_LINES_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "lines": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {"id": {"type": "INTEGER"}, "gender": {"type": "STRING"}},
+                "required": ["id", "gender"],
+            },
+        }
+    },
+    "required": ["lines"],
+}
+
+
 def _clean_gender(value):
     g = str(value or "").strip().lower()
     if g in ("m", "man", "boy", "male voice"):
@@ -493,6 +511,42 @@ def _clean_gender(value):
     if g in ("f", "woman", "girl", "female voice"):
         return "female"
     return g if g in ("male", "female") else ""
+
+
+def label_genders(pcm, lines):
+    """Ask Gemini for the speaker voice of each line in one audio chunk.
+    lines = [(id, text, start_sec, end_sec)], times from the start of this audio chunk.
+    Returns {id: "male" | "female"}."""
+    if not api_key():
+        raise RuntimeError("GEMINI_API_KEY is not set.")
+    if not lines:
+        return {}
+    items = [{"id": int(i), "start": round(float(s), 2), "end": round(float(e), 2), "text": t}
+             for i, t, s, e in lines]
+    prompt = (
+        "You are a casting director for a video dubbing studio.\n"
+        "Listen to this audio. Each line below is one spoken line in this audio, with its start and end time in seconds from the start of this audio, and its transcript.\n"
+        "For each line decide who speaks: \"male\" or \"female\". Judge from the sound of the voice only: a man can have a high voice and a woman can have a low voice. Do not guess from the words.\n"
+        "Every id must appear exactly once, with the id unchanged.\n"
+        'Output JSON only: {"lines":[{"id":0,"gender":"male"}]}'
+    )
+    parts = [_audio_part(pcm), {"text": prompt}, {"text": "Lines (JSON):\n" + json.dumps(items, ensure_ascii=False)}]
+    _, raw = _generate(parts, schema=GENDER_LINES_SCHEMA, thinking=os.getenv("GEMINI_ASR_THINKING", "off"))
+    data = _parse_json(raw)
+    got = data.get("lines") if isinstance(data, dict) else data
+    out = {}
+    if isinstance(got, list):
+        for item in got:
+            if not isinstance(item, dict):
+                continue
+            try:
+                i = int(item.get("id"))
+            except Exception:
+                continue
+            g = _clean_gender(item.get("gender"))
+            if g in ("male", "female"):
+                out[i] = g
+    return out
 
 
 def transcribe_audio(pcm, source):
@@ -557,7 +611,7 @@ def _fused_prompt(source, target):
         f"   Be exact: keep every fact and number, and keep negation (no, not, never) correct. Translate idioms by meaning, not word for word. Use the same {tgt} word for a repeated {src} term. Do not leave {src} words in the {tgt} line unless they are names.\n"
         "3. Split at sentences or clauses: 4 to 12 words per segment, at most 5 seconds per segment. Do not merge many sentences into one segment.\n"
         "4. Give start and end time in seconds from the beginning of this audio. Segments must not overlap.\n"
-        "5. For each segment add \"gender\": \"male\" or \"female\" - the voice of the person who speaks in that segment, judged from the pitch of the voice.\n"
+        "5. For each segment add \"gender\": \"male\" or \"female\" - the voice of the person who speaks in that segment, judged from the sound of the voice (a man can have a high voice).\n"
         "6. Do not add comments. If there is no speech, return an empty list.\n"
         'Output JSON only: {"segments":[{"start":0.0,"end":2.5,"text":"...","translation":"...","gender":"female"}]}'
     )
