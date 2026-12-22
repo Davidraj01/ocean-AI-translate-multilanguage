@@ -593,8 +593,8 @@ def _preload():
 
 threading.Thread(target=_preload, daemon=True).start()
 
-def run(cmd):
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+def run(cmd, cwd=None):
+    p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if p.returncode:
         raise RuntimeError(p.stderr[-2500:])
     return p.stdout
@@ -824,6 +824,49 @@ def make_vtt(segments):
         lines.append(f"{ts(seg['start'])} --> {ts(seg['end'])}")
         lines.append(text)
         lines.append("")
+    return "\n".join(lines)
+
+def _sub_lines(segments):
+    # Text lines for burned or soft subtitles: no braces, no line breaks.
+    out = []
+    for seg in segments:
+        text = (seg.get("text") or "").replace("{", "(").replace("}", ")").replace("\r", " ").replace("\n", " ").strip()
+        if text:
+            out.append((max(0.0, seg["start"]), max(0.0, seg["end"]), text))
+    return out
+
+def make_ass(segments, code):
+    # Build an ASS subtitle file to burn the text into the video. The font matches the language:
+    # Nirmala UI has Tamil glyphs; Arial is used for English.
+    def ts(t):
+        cs = int(round(max(0.0, t) * 100))
+        h, cs = divmod(cs, 360000); m, cs = divmod(cs, 6000); s, cs = divmod(cs, 100)
+        return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+    font = "Nirmala UI" if code == "ta" else "Arial"
+    lines = [
+        "[Script Info]", "ScriptType: v4.00+", "PlayResX: 1280", "PlayResY: 720", "WrapStyle: 0", "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: Default,{font},44,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,50,50,32,1",
+        "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    for start, end, text in _sub_lines(segments):
+        if end <= start:
+            end = start + 0.5
+        lines.append(f"Dialogue: 0,{ts(start)},{ts(end)},Default,,0,0,0,,{text}")
+    return "\n".join(lines) + "\n"
+
+def make_srt(segments):
+    # Build SRT subtitles (UTF-8) for a soft subtitle track in the downloaded MP4.
+    def ts(t):
+        ms = int(round(max(0.0, t) * 1000))
+        h, ms = divmod(ms, 3600000); m, ms = divmod(ms, 60000); s, ms = divmod(ms, 1000)
+        return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+    lines = []
+    for i, (start, end, text) in enumerate(_sub_lines(segments), 1):
+        if end <= start:
+            end = start + 0.5
+        lines += [str(i), f"{ts(start)} --> {ts(end)}", text, ""]
     return "\n".join(lines)
 
 class JobCancelled(Exception):
@@ -1223,15 +1266,28 @@ def process_video(job_id, input_path, target_codes, source_lang="auto", ceo_voic
         set_progress("Mixing audio tracks into MP4")
         # Single FFmpeg pass: fit each segment to its time slot, place it at the segment start, mix, and mux.
         cmd = ["ffmpeg","-y","-i",str(input_path)]
-        filter_parts = []
-        input_index = 1
         seg_inputs = {}
+        input_index = 1
         for code in target_codes:
             for n in range(len(transcript)):
                 mp3 = tts_files[code][n]
                 cmd += ["-i", str(mp3)]
                 seg_inputs[(code, n)] = input_index
                 input_index += 1
+        # Burned subtitles: the text of the default audio track is written into the video frames,
+        # so every player shows it (English text for English audio, Tamil text for Tamil audio).
+        # Other selected languages get a soft subtitle track in the MP4 for the player's menu.
+        sub_texts = {code: [{"start":seg["start"],"end":seg["end"],"text":translations[code][n]} for n, seg in enumerate(transcript)] for code in target_codes}
+        burned = target_codes[0]
+        (work / "burn.ass").write_text(make_ass(sub_texts[burned], burned), encoding="utf-8")
+        soft_index = {}
+        for code in target_codes[1:]:
+            srt_name = f"subs_{ISO_CODES.get(code, code)}.srt"
+            (work / srt_name).write_text(make_srt(sub_texts[code]), encoding="utf-8")
+            cmd += ["-i", srt_name]
+            soft_index[code] = input_index
+            input_index += 1
+        filter_parts = ["[0:v:0]ass=burn.ass[v]"]
         for code in target_codes:
             sequence = []
             previous_end = 0.0
@@ -1291,18 +1347,24 @@ def process_video(job_id, input_path, target_codes, source_lang="auto", ceo_voic
         # translated audio at once (some players ignore the default-track flag and
         # play the original audio). The original audio stays as a selectable track in
         # the in-page player; it is built below from the uploaded file.
-        cmd += ["-map","0:v:0"]
+        cmd += ["-map","[v]"]
         for code in target_codes:
             cmd += ["-map", f"[m{code}]"]
-        cmd += ["-c:v","copy","-c:a","aac","-b:a","160k"]
+        for code in target_codes[1:]:
+            cmd += ["-map", f"{soft_index[code]}:s:0"]
+        cmd += ["-c:v","libx264","-preset","veryfast","-crf","20","-pix_fmt","yuv420p","-c:a","aac","-b:a","160k"]
         orig_codec = audio_codec(input_path)
         for i, code in enumerate(target_codes):
             iso = ISO_CODES.get(code, code)
             cmd += [f"-metadata:s:a:{i}", f"language={iso}", f"-metadata:s:a:{i}", f"title={LANGUAGES[code]['name']}",
                     f"-disposition:a:{i}", "default" if i == 0 else "0"]
+        for j, code in enumerate(target_codes[1:]):
+            iso = ISO_CODES.get(code, code)
+            cmd += ["-c:s","mov_text",f"-metadata:s:s:{j}", f"language={iso}", f"-metadata:s:s:{j}", f"title={LANGUAGES[code]['name']}",
+                    f"-disposition:s:{j}", "0"]
         output = OUTPUTS / f"{job_id}_multilingual.mp4"
         cmd += ["-movflags","+faststart",str(output)]
-        run(["ffmpeg","-nostdin","-loglevel","error"] + cmd[1:])
+        run(["ffmpeg","-nostdin","-loglevel","error"] + cmd[1:], cwd=str(work))
 
         # Build a temporary preview set for the in-page player: a video-only file and one
         # small audio file per track. This lets the user switch audio tracks like a pro player.
@@ -1329,10 +1391,13 @@ def process_video(job_id, input_path, target_codes, source_lang="auto", ceo_voic
             list(ptp.map(run, jobs_pv))
         tracks = []
         for i, code in enumerate(target_codes):
-            # Subtitles in the same language as this audio track.
-            subs = [{"start":seg["start"],"end":seg["end"],"text":translations[code][n]} for n, seg in enumerate(transcript)]
+            # Subtitles in the same language as this audio track. The default track's text is
+            # already burned into the video, so it needs no page subtitle file (no double text).
+            if i == 0:
+                tracks.append({"name":LANGUAGES[code]["name"],"src":f"/api/preview/{job_id}/audio_{i}.m4a"})
+                continue
             sub_name = f"subs_{i}.vtt"
-            (pv / sub_name).write_text(make_vtt(subs), encoding="utf-8")
+            (pv / sub_name).write_text(make_vtt(sub_texts[code]), encoding="utf-8")
             tracks.append({"name":LANGUAGES[code]["name"],"src":f"/api/preview/{job_id}/audio_{i}.m4a","subs":f"/api/preview/{job_id}/{sub_name}"})
         if orig_codec:
             orig_lang = detect_result.get("language") or ""
@@ -1343,7 +1408,7 @@ def process_video(job_id, input_path, target_codes, source_lang="auto", ceo_voic
 
         elapsed = time.time() - started
         voice_counts = {"male": sum(1 for s in transcript if s.get("gender") == "male"), "female": sum(1 for s in transcript if s.get("gender") != "male")}
-        jobs[job_id] = {"status":"done","progress":f"Ready to download ({elapsed:.1f}s)","download":f"/api/download/{job_id}","languages":[LANGUAGES[c]["name"] for c in target_codes],"voices":voice_counts,"ceo_voice":(", ".join(LANGUAGES[c]["name"] for c in ceo_codes) if ceo_codes else None),"elapsed_seconds":round(elapsed,1),"engine":ENGINE,"tts":("clone" if ceo_codes else TTS_ENGINE),"translator":TRANSLATOR,"preview":{"video":f"/api/preview/{job_id}/video.mp4","tracks":tracks}}
+        jobs[job_id] = {"status":"done","progress":f"Ready to download ({elapsed:.1f}s)","download":f"/api/download/{job_id}","languages":[LANGUAGES[c]["name"] for c in target_codes],"subtitles_language":LANGUAGES[burned]["name"],"voices":voice_counts,"ceo_voice":(", ".join(LANGUAGES[c]["name"] for c in ceo_codes) if ceo_codes else None),"elapsed_seconds":round(elapsed,1),"engine":ENGINE,"tts":("clone" if ceo_codes else TTS_ENGINE),"translator":TRANSLATOR,"preview":{"video":f"/api/preview/{job_id}/video.mp4","tracks":tracks}}
         # Do not keep the uploaded video or the temporary voice files on disk.
         Path(input_path).unlink(missing_ok=True)
         shutil.rmtree(work, ignore_errors=True)

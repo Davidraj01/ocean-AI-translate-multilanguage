@@ -11,6 +11,7 @@ A standalone Windows-friendly prototype for creating a single MP4 with dubbed au
 - Generate natural neural speech with Microsoft Edge TTS.
 - Mux the dubbed audio tracks into one MP4 using FFmpeg. The original audio is kept as a selectable track in the page player, not in the downloaded MP4.
 - In-page preview player with an Audio track menu, mute/volume controls and subtitles in the selected audio language.
+- The downloaded MP4 has subtitles burned into the video in the default audio language: English text for English audio, Tamil text for Tamil audio. Other selected languages are added as soft subtitle tracks.
 - Generation starts automatically when you choose a video. Changing the language choice stops the old job and starts a new one.
 - Videos are not stored: uploads and temporary files are deleted after processing, results after download.
 - Download the finished MP4.
