@@ -21,12 +21,7 @@ API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 
-LANG_NAMES = {
-    "ta": "Tamil", "en": "English", "hi": "Hindi", "ml": "Malayalam", "si": "Sinhala",
-    "bn": "Bengali", "id": "Indonesian", "ms": "Malay", "fil": "Filipino", "th": "Thai",
-    "vi": "Vietnamese", "fj": "Fijian", "sm": "Samoan", "mi": "Maori", "to": "Tongan",
-    "sw": "Swahili", "ar": "Arabic", "fr": "French",
-}
+LANG_NAMES = {"ta": "Tamil", "en": "English"}
 
 SEGMENT_SCHEMA = {
     "type": "OBJECT",

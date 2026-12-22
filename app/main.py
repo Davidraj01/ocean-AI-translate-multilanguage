@@ -52,23 +52,7 @@ app.mount("/static", StaticFiles(directory=str(ROOT / "static")), name="static")
 
 LANGUAGES = {
     "ta": {"name":"Tamil","voice":"ta-IN-PallaviNeural","voice_male":"ta-IN-ValluvarNeural"},
-    "en": {"name":"English","voice":"en-US-JennyNeural","voice_male":"en-US-AndrewNeural"},
-    "hi": {"name":"Hindi","voice":"hi-IN-SwaraNeural","voice_male":"hi-IN-MadhurNeural"},
-    "ml": {"name":"Malayalam","voice":"ml-IN-SobhanaNeural","voice_male":"ml-IN-MidhunNeural"},
-    "si": {"name":"Sinhala","voice":"si-LK-ThiliniNeural","voice_male":"si-LK-SameeraNeural"},
-    "bn": {"name":"Bengali","voice":"bn-IN-TanishaaNeural","voice_male":"bn-IN-BashkarNeural"},
-    "id": {"name":"Indonesian","voice":"id-ID-GadisNeural","voice_male":"id-ID-ArdiNeural"},
-    "ms": {"name":"Malay","voice":"ms-MY-YasminNeural","voice_male":"ms-MY-OsmanNeural"},
-    "fil": {"name":"Filipino","voice":"fil-PH-BlessicaNeural","voice_male":"fil-PH-AngeloNeural"},
-    "th": {"name":"Thai","voice":"th-TH-PremwadeeNeural","voice_male":"th-TH-NiwatNeural"},
-    "vi": {"name":"Vietnamese","voice":"vi-VN-HoaiMyNeural","voice_male":"vi-VN-NamMinhNeural"},
-    "fj": {"name":"Fijian (translation support varies)","voice":None},
-    "sm": {"name":"Samoan (translation support varies)","voice":None},
-    "mi": {"name":"Māori","voice":"mi-NZ-MaiaNeural"},
-    "to": {"name":"Tongan (translation support varies)","voice":None},
-    "sw": {"name":"Swahili","voice":"sw-KE-ZuriNeural","voice_male":"sw-KE-RafikiNeural"},
-    "ar": {"name":"Arabic","voice":"ar-SA-ZariyahNeural","voice_male":"ar-SA-HamedNeural"},
-    "fr": {"name":"French","voice":"fr-FR-DeniseNeural","voice_male":"fr-FR-YvesNeural"}
+    "en": {"name":"English","voice":"en-US-JennyNeural","voice_male":"en-US-AndrewNeural"}
 }
 
 def voice_for(code, gender=""):
@@ -79,11 +63,7 @@ def voice_for(code, gender=""):
     return info["voice"]
 jobs = {}
 # MP4 language tags need 3-letter ISO 639-2 codes.
-ISO_CODES = {
-    "ta":"tam","en":"eng","hi":"hin","ml":"mal","si":"sin","bn":"ben","id":"ind",
-    "ms":"msa","fil":"fil","th":"tha","vi":"vie","fj":"fij","sm":"smo","mi":"mri",
-    "to":"ton","sw":"swa","ar":"ara","fr":"fra"
-}
+ISO_CODES = {"ta":"tam","en":"eng"}
 
 # --- Fast settings: tiny model, single beam, keep model loaded between jobs ---
 _model = None
@@ -145,8 +125,6 @@ def get_model():
                 )
     return _model
 
-# Whisper uses different codes for a few languages.
-WHISPER_CODES = {"fil": "tl"}
 SR = 16000
 # Tamil speech: parakeet-tamil-kili (NVIDIA Parakeet TDT fine-tuned for conversational Tamil + English).
 # It keeps English words in Latin script ("AI", "IT industry", "full stack"), adds punctuation and gives
@@ -840,9 +818,11 @@ def process_video(job_id, input_path, target_codes, source_lang="auto"):
             if source == "auto":
                 set_progress("Detecting spoken language")
                 detected = detect_spoken_language(wav)
+                if detected not in LANGUAGES:
+                    raise RuntimeError("This version supports only Tamil and English speech.")
             else:
-                detected = WHISPER_CODES.get(source, source)
-            google_code = {"tl": "fil"}.get(detected, detected)
+                detected = source
+            google_code = detected
             if ENGINE == "google" and google_code in google_engine.STT_LOCALE:
                 set_progress("Transcribing with Google Cloud Speech-to-Text")
                 transcript = transcribe_google(wav, google_code, set_progress, check_cancel)

@@ -15,13 +15,9 @@ import numpy as np
 import requests
 
 # App language code -> BCP-47 locale used by Speech-to-Text and Text-to-Speech.
-STT_LOCALE = {
-    "ta": "ta-IN", "en": "en-US", "hi": "hi-IN", "ml": "ml-IN", "si": "si-LK",
-    "bn": "bn-IN", "id": "id-ID", "ms": "ms-MY", "fil": "fil-PH", "th": "th-TH",
-    "vi": "vi-VN", "mi": "mi-NZ", "sw": "sw-KE", "ar": "ar-SA", "fr": "fr-FR",
-}
+STT_LOCALE = {"ta": "ta-IN", "en": "en-US"}
 # App language code -> Cloud Translation language code.
-TR_CODE = {"fil": "fil"}
+TR_CODE = {}
 
 _lock = threading.Lock()
 _creds = None
